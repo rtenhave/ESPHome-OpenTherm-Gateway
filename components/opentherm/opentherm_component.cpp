@@ -157,6 +157,7 @@ namespace esphome
       }
 
       fetchPendingValue();
+      checkManualTimeout();
     }
 
     void OpenthermComponent::update()
@@ -190,6 +191,8 @@ namespace esphome
 
       if (rejected_frames_sensor_ != nullptr)
         rejected_frames_sensor_->publish_state(rejected_frames_);
+      if (missed_responses_sensor_ != nullptr)
+        missed_responses_sensor_->publish_state(missed_responses_);
 
       for (auto &tsp : tsp_params_)
       {
@@ -246,6 +249,14 @@ namespace esphome
         room_temperature_sensor_->publish_state(cached_room_temp_.value);
       if (room_setpoint_sensor_ != nullptr && !std::isnan(cached_room_setpoint_.value))
         room_setpoint_sensor_->publish_state(cached_room_setpoint_.value);
+
+      if (ch_limit_seen_tset_)
+      {
+        if (thermostat_ch_setpoint_sensor_ != nullptr && !std::isnan(last_thermostat_tset_))
+          thermostat_ch_setpoint_sensor_->publish_state(last_thermostat_tset_);
+        if (ch_limit_active_sensor_ != nullptr)
+          ch_limit_active_sensor_->publish_state(ch_limit_active_);
+      }
 
       for (auto &read_sensor : read_sensors_)
       {
@@ -475,8 +486,58 @@ namespace esphome
           "DHW");
     }
 
+    float OpenthermComponent::getChLimit() const
+    {
+      float limit = ch_limit_default_;
+      if (ch_limit_number_ != nullptr && ch_limit_number_->has_state() && !std::isnan(ch_limit_number_->state))
+        limit = ch_limit_number_->state;
+      return ch_limit::limit_is_valid(limit) ? limit : NAN;
+    }
+
+    float OpenthermComponent::getManualSetpoint() const
+    {
+      if (manual_switch_ == nullptr || manual_number_ == nullptr || !manual_switch_->state)
+        return NAN;
+      if (!manual_number_->has_state())
+        return NAN;
+      float value = manual_number_->state;
+      return ch_limit::limit_is_valid(value) ? value : NAN;
+    }
+
+    void OpenthermComponent::checkManualTimeout()
+    {
+      if (manual_switch_ == nullptr)
+        return;
+
+      bool on = manual_switch_->state;
+      if (on && !manual_was_on_)
+      {
+        manual_on_since_ = millis();
+        ESP_LOGI(TAG, "Manual flow setpoint mode ON%s",
+                 manual_force_ch_enable_ ? " (gateway requests heating)" : "");
+      }
+      else if (!on && manual_was_on_)
+      {
+        ESP_LOGI(TAG, "Manual flow setpoint mode OFF, thermostat in control");
+      }
+      manual_was_on_ = on;
+
+      if (on && manual_timeout_ms_ > 0 && millis() - manual_on_since_ >= manual_timeout_ms_)
+      {
+        ESP_LOGW(TAG, "Manual flow setpoint mode timed out, switching off");
+        manual_switch_->turn_off();
+      }
+    }
+
     bool OpenthermComponent::setHeatingTargetTemperature(float temperature)
     {
+      // The limit also applies to overrides from Home Assistant
+      float limit = getChLimit();
+      if (!std::isnan(limit) && temperature > limit)
+      {
+        ESP_LOGW(TAG, "CH override %.1f°C exceeds limit, using %.1f°C", temperature, limit);
+        temperature = limit;
+      }
       return setTemperatureWithVerification(
           temperature,
           OpenThermMessageID::TSet,
@@ -523,25 +584,96 @@ namespace esphome
       if (msg_type == OpenThermMessageType::WRITE_DATA && !instance_->checkThermostatWrite(request))
         return;
 
-      // Rewrite after validation: buildRequest() recomputes parity and would hide a corrupted frame
+      // Everything below rewrites the (validated) thermostat frame, so keep the original for
+      // the reply and the sensors. ch_limit helpers recompute parity only after validation.
+      const unsigned long thermostat_request = request;
+      const float limit = instance_->getChLimit();
+      const float manual = instance_->getManualSetpoint();
+      const bool manual_on = !std::isnan(manual);
+      const bool is_tset_write = msg_type == OpenThermMessageType::WRITE_DATA && id == OpenThermMessageID::TSet;
+
+      // 1. Manual mode: replace TSet with the manual setpoint (capped by the limit) and, if
+      //    configured, request central heating ourselves.
+      bool manual_changed = false;
+      bool status_forced = false;
+      if (manual_on)
+      {
+        request = ch_limit::apply_manual_setpoint(request, manual, limit, manual_changed);
+        if (instance_->manual_force_ch_enable_)
+          request = ch_limit::force_ch_enable(request, status_forced);
+      }
+
+      // 2. CH setpoint limit: lower TSet (and optionally MaxTSet) writes to the configured limit
+      bool clamped = false;
+      request = ch_limit::clamp_request(request, limit, instance_->ch_limit_max_tset_, clamped);
+
+      // 3. Heating climate Off blocks CH, unless manual mode requests heating (manual wins)
       if (id == OpenThermMessageID::Status && msg_type == OpenThermMessageType::READ_DATA &&
+          !(manual_on && instance_->manual_force_ch_enable_) &&
           instance_->block_ch_when_off_ && instance_->heating_water_climate_ != nullptr &&
           instance_->heating_water_climate_->mode == climate::CLIMATE_MODE_OFF)
         request = instance_->ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::Status,
                                                (request & 0xFFFF) & ~(1u << 8));
 
+      if (is_tset_write)
+      {
+        const float thermostat_tset = ch_limit::f88_to_float(ch_limit::data(thermostat_request));
+        const float wanted = manual_on ? manual : thermostat_tset;
+        instance_->last_thermostat_tset_ = thermostat_tset;
+        instance_->ch_limit_active_ = !std::isnan(limit) && wanted > limit;
+        instance_->ch_limit_seen_tset_ = true;
+      }
+      const bool tset_changed = manual_changed || clamped;
+
+      // No logging until the thermostat has its answer: log output (USB serial, API over WiFi)
+      // takes time and would delay the exchange on both sides.
       unsigned long response = instance_->ot_->sendRequest(request);
       bool relayed = instance_->isValidReply(request, response);
+
+      unsigned long thermostat_response = response;
+      if (relayed && instance_->ot_->isValidResponse(response))
+      {
+        // Optionally echo the thermostat's own value in the ACK, so it never sees the changed setpoint
+        if (tset_changed && instance_->ch_limit_mask_ack_ &&
+            instance_->ot_->getMessageType(response) == OpenThermMessageType::WRITE_ACK)
+          thermostat_response = ch_limit::replace_data(response, ch_limit::data(thermostat_request));
+
+        // The status response echoes the master flags; give the thermostat back its own flags
+        if (status_forced)
+          thermostat_response = ch_limit::restore_master_status_echo(response, ch_limit::data(thermostat_request));
+      }
+
       // Not answering makes the thermostat time out and retry instead of acting on garbage
       if (relayed)
-        instance_->slave_ot_->sendResponse(response);
-      else if (response != 0)
-        instance_->rejectFrame(response, "boiler response does not match request");
+        instance_->slave_ot_->sendResponse(thermostat_response);
       instance_->last_relay_ms_ = millis();
 
-      bool valid = relayed && instance_->ot_->isValidResponse(response);
+      // Exchange finished; logging is safe from here
+      if (!relayed)
+      {
+        if (response == 0)
+        {
+          instance_->missed_responses_++;
+          ESP_LOGW(TAG, "No answer from appliance to 0x%08lX, total missed: %u", request,
+                   static_cast<unsigned>(instance_->missed_responses_));
+        }
+        else
+          instance_->rejectFrame(response, "boiler response does not match request");
+      }
+      if (tset_changed)
+      {
+        ESP_LOGD(TAG, "%s thermostat write id %u: %.1f°C -> %.1f°C", manual_changed ? "Manual" : "Limited",
+                 static_cast<unsigned>(ch_limit::data_id(thermostat_request)),
+                 ch_limit::f88_to_float(ch_limit::data(thermostat_request)),
+                 ch_limit::f88_to_float(ch_limit::data(request)));
+      }
+      if (status_forced)
+      {
+        ESP_LOGV(TAG, "Manual mode: CH enable forced in status request");
+      }
+      ESP_LOGV(TAG, "Relayed 0x%08lX (sent 0x%08lX) -> 0x%08lX", thermostat_request, request, response);
 
-      ESP_LOGV(TAG, "Relayed 0x%08lX -> 0x%08lX", request, response);
+      bool valid = relayed && instance_->ot_->isValidResponse(response);
 
       // Update status response (critical for binary sensors)
       if (id == OpenThermMessageID::Status && valid)
@@ -549,18 +681,19 @@ namespace esphome
         last_status_response_ = response;
       }
 
-      // Store response for processing in loop()
-      if (valid)
+      // Store for processing in loop().
+      // WRITE-DATA: cache the value sent to the appliance. Its WRITE-ACK may carry other data
+      // (some appliances, e.g. the Weheat Flint, acknowledge every write with 0).
+      if (msg_type == OpenThermMessageType::WRITE_DATA)
       {
-        last_intercepted_response_ = response;
+        last_intercepted_response_ = request; // the frame actually sent (after limit / manual mode)
         last_intercepted_id_ = id;
         has_new_intercepted_response_ = true;
       }
-      // Also cache WRITE-DATA requests (thermostat setting values)
-      else if (msg_type == OpenThermMessageType::WRITE_DATA)
+      // READ-DATA: cache the appliance's answer
+      else if (valid)
       {
-        // For WRITE requests, cache the REQUEST data (what thermostat wants to set)
-        last_intercepted_response_ = request; // Use request, not response
+        last_intercepted_response_ = response;
         last_intercepted_id_ = id;
         has_new_intercepted_response_ = true;
       }
@@ -926,6 +1059,8 @@ namespace esphome
       unsigned long request = ot_->buildRequest(OpenThermRequestType::READ, fetch.id, fetch.data);
       unsigned long response = ot_->sendRequest(request);
       fetch.cache->last_update = millis(); // Also on failure, to rate limit retries
+      if (response == 0)
+        missed_responses_++;
 
       if (isValidReply(request, response) && ot_->isValidResponse(response))
       {

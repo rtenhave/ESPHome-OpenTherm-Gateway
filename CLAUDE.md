@@ -15,6 +15,8 @@ This is an ESPHome external component with the standard structure:
   - `__init__.py` - Main component registration, defines the opentherm hub and all directly attached sensors/binary sensors
   - `opentherm_component.{h,cpp}` - Core C++ gateway implementation
   - `opentherm_climate.{h,cpp}` - Climate entity implementation for HA
+  - `ch_limit.h` - Pure frame helpers for the CH setpoint limit and manual mode (clamp, manual TSet, force CH enable, status echo restore), unit-tested in `tests/ch_limit_unit/`
+  - `opentherm_lib.{h,cpp}` - Vendored OpenTherm Library 1.1.4 (MIT). Only change: on ESP32 frame transmission runs inside `portENTER_CRITICAL` (see Component Dependencies). `opentherm_component.h` includes `OpenTherm.h` instead when one is on the include path (the host test stub), and `opentherm_lib.cpp` compiles to nothing then
   - `sensor.py`, `binary_sensor.py`, `climate.py` - **Separate platform integrations** (alternative configuration style, not used in main examples)
 
 **Important**: This component supports two configuration patterns:
@@ -48,7 +50,7 @@ Key implementation details:
 
 Each climate entity uses a callback pattern to communicate temperature changes back to the main component, which then sends OpenTherm WRITE commands.
 
-Heating climate mode is persisted only with `block_ch_when_off: true` (`persist_mode_`), in its own preference key (`mode_pref_`, saved in `control()`), not `restore_state_()`: older firmware saved Off as a no-op, and restoring it after an upgrade would silently block CH. No saved key = HEAT. With `heating_water_climate.block_ch_when_off: true` (default false, opt-in because Off used to be a no-op), Off blocks CH: `processRequest()` clears the master CH enable bit (bit 8) in the thermostat's READ Status (Data-ID 0) frame, after frame validation (`buildRequest()` recomputes parity, so rewriting first would hide a corrupted frame). The boiler's Status response echoes the cleared bit back to the thermostat.
+Heating climate mode is persisted only with `block_ch_when_off: true` (`persist_mode_`), in its own preference key (`mode_pref_`, saved in `control()`), not `restore_state_()`: older firmware saved Off as a no-op, and restoring it after an upgrade would silently block CH. No saved key = HEAT. With `heating_water_climate.block_ch_when_off: true` (default false, opt-in because Off used to be a no-op), Off blocks CH: `processRequest()` clears the master CH enable bit (bit 8) in the thermostat's READ Status (Data-ID 0) frame, after frame validation (`buildRequest()` recomputes parity, so rewriting first would hide a corrupted frame). The boiler's Status response echoes the cleared bit back to the thermostat. Manual mode with `force_ch_enable` wins over this block (see CH Setpoint Limit and Manual Flow Setpoint).
 
 ## Build and Test Commands
 
@@ -77,7 +79,7 @@ esphome compile build.yaml
 ```
 
 ### Host Tests (gateway logic, no device)
-`tests/host/test_gateway.cpp` compiles the real `opentherm_component.cpp` and `opentherm_climate.cpp` against stubs in `tests/host/stubs` (fake ESPHome entities, fake `OpenTherm` bus recording frames sent to boiler/thermostat, fake `millis()`). Covers frame validation, write confirmations, TSP read/set/range, CH blocking, climate mode restore. New library or ESPHome calls in the component need a matching stub.
+`tests/host/test_gateway.cpp` compiles the real `opentherm_component.cpp` and `opentherm_climate.cpp` against stubs in `tests/host/stubs` (fake ESPHome entities, fake `OpenTherm` bus recording frames sent to boiler/thermostat, fake `millis()`). Covers frame validation, write confirmations, TSP read/set/range, CH blocking, climate mode restore, CH setpoint limit, manual mode (incl. precedence over CH blocking) and `missed_responses`. `ch_limit.h` has its own unit test: `g++ -std=c++17 -I components/opentherm tests/ch_limit_unit/ch_limit_test.cpp -o t && ./t`. New library or ESPHome calls in the component need a matching stub.
 ```bash
 g++ -std=gnu++20 -Wall -Wextra -I tests/host/stubs -I components/opentherm tests/host/test_gateway.cpp components/opentherm/opentherm_component.cpp components/opentherm/opentherm_climate.cpp -o host_tests && ./host_tests
 # Windows without g++:
@@ -103,14 +105,15 @@ The GitHub Actions workflow (`.github/workflows/build.yml`) automatically builds
 3. Runs host tests (`tests/host`, g++), then validates the component compiles successfully
 4. Compiles `tests/minimal_hub/minimal_hub_test.yaml` (hub-only config with no top-level platform sections, regression test for issue #17)
 5. Compiles `tests/tsp/tsp_test.yaml` (`frame_validation`, `rejected_frames`, `tsp` with sensor/number)
+6. Runs the `ch_limit.h` unit test and compiles `tests/ch_setpoint_limit/ch_setpoint_limit_test.yaml` (ESP32-S3: `ch_setpoint_limit`, `manual_setpoint`, `missed_responses`)
 
 The release workflow (`.github/workflows/release.yml`) runs on `v*` tag push: it reuses the build workflow (`workflow_call`) and, only if that passes, creates the GitHub release with auto-generated notes. It sets `permissions: contents: write` because the repo's default `GITHUB_TOKEN` is read-only. To release, push a tag (`git tag v2.4.0 && git push origin v2.4.0`) and edit the release text afterwards if needed; do not create the release manually first.
 
 ## Component Dependencies
 
 - ESPHome 2022.5.0 or newer
-- OpenTherm Library 1.1.4 (automatically installed via `cg.add_library()`)
-- Required ESPHome platforms: binary_sensor, sensor, climate, button, number (auto-loaded via `AUTO_LOAD` in `__init__.py`; no empty top-level sections needed)
+- OpenTherm Library 1.1.4, vendored as `components/opentherm/opentherm_lib.{h,cpp}` (no `cg.add_library()`). Only change: on ESP32 the bit-banged transmission of a frame (~34 ms) runs inside `portENTER_CRITICAL`, because Arduino's `noInterrupts()`/`interrupts()` don't nest on ESP32 (the library calls `interrupts()` itself) and WiFi/flash interrupts would otherwise stretch the 500 µs half-bits
+- Required ESPHome platforms: binary_sensor, sensor, climate, button, number, switch (auto-loaded via `AUTO_LOAD` in `__init__.py`; no empty top-level sections needed)
 
 ## OpenTherm Protocol Documentation
 
@@ -148,7 +151,7 @@ Default pins match NodeMCU/ESP8266 layout:
 - **Smart caching**: Sensor values are cached from intercepted thermostat↔boiler communication (1-minute timeout)
   - If termostat regularly requests a value, gateway uses the cached value (zero additional bus traffic)
   - If cache expires (no request from thermostat for >1 minute), gateway requests it directly
-  - **WRITE-DATA caching**: The component also caches WRITE requests (e.g., when thermostat sets TSet) to capture setpoint changes
+  - **WRITE-DATA caching**: For WRITE requests the component caches the frame actually sent to the boiler (after limit / manual mode), not the WRITE-ACK data: some appliances (e.g. Weheat Flint) acknowledge every write with data 0
 - **Immediate feedback**: When setting temperatures via climate entities, the component verifies the setpoint immediately and updates the UI
 - **Room climate (read-only)**: `room_climate` displays room data; `target_temperature` follows intercepted thermostat TrSet
 - **External room source**: `room_climate.current_temperature_sensor` can override `current_temperature` (fallback to intercepted Tr)
@@ -393,7 +396,8 @@ const unsigned long THERMOSTAT_SILENT_{3000};     // no thermostat traffic for 3
 ### Frame Safety and Anomaly Logging
 
 - Thermostat frames with library status `INVALID` (partial Manchester frame) or `TIMEOUT` (late/stuck) are **not forwarded**. Each one logs `WARN Dropped thermostat frame 0x... (INVALID|TIMEOUT)` and increments the optional `dropped_frames` sensor (diagnostic, `total_increasing`), so HA history records them without a log listener.
-- A boiler response that is `0` (no answer) or has bad parity is not relayed to the thermostat; the thermostat times out and retries.
+- A boiler response that is `0` (no answer) or has bad parity is not relayed to the thermostat; the thermostat times out and retries. No answer at all logs WARN `No answer from appliance ...` and increments the optional `missed_responses` sensor (diagnostic, `total_increasing`); the gateway's own queued reads count too. An answer that fails `isValidReply()` counts in `rejected_frames` instead.
+- `processRequest()` logs nothing between receiving a thermostat frame and answering it (except rejections, which end the exchange): log output (USB serial, API over WiFi) delays the exchange and causes boiler timeouts, worst at VERBOSE. Logging follows `slave_ot_->sendResponse()`.
 - `last_status_response_` is only updated from valid Status responses.
 - Every thermostat WRITE-DATA frame is tracked per data-id (per TSP index for Data-ID 11): the first write logs at WARN (expected once per key after boot), changed data logs at DEBUG. A WARN for a new key long after boot points to a corrupted frame.
 - Parity passes for ~50% of corrupted frames (root cause of the Beretta heating curve jumping to about -100: a corrupted `WRITE ID 11` TSP 0xF0 frame landing on 0xFA). `frame_validation` (defaults on, OT 2.2 rules) adds:
@@ -401,7 +405,7 @@ const unsigned long THERMOSTAT_SILENT_{3000};     // no thermostat traffic for 3
   - `check_response_id`: boiler response must be a response type with the request's Data-ID (and the requested index for a TSP READ_ACK), else it is not relayed. `isValidReply()` implements this; the gateway's own queued reads use it too.
   - `write_confirmations` (default 2, 1 = off): a changed WRITE to a persistent parameter (Data-ID 11, 13, 14, 56, 57 or >=128) is forwarded only after that many identical frames within `CONFIRM_WINDOW_` (30 s) (`checkThermostatWrite()`). The first gets no answer; the thermostat retries. TSet (1, rewritten every cycle, self-heals) and Command (4, one-shot) are not held. A pending write replaced by different data or expired logs WARN "Discarded unconfirmed" (corruption signature). Pending map capped at 8, oldest evicted.
 - Rejected frames are not forwarded/answered, log WARN `Rejected frame 0x... (reason)` and increment optional `rejected_frames` (diagnostic, `total_increasing`).
-- Validation runs on the original thermostat frame, before any rewrite.
+- Validation runs on the original thermostat frame, before any rewrite. Rewrite order after validation: manual mode (TSet, CH enable), CH setpoint limit, then CH blocking (skipped while manual mode forces CH enable).
 
 ```yaml
 opentherm:
@@ -414,6 +418,12 @@ opentherm:
     check_response_id: true
     write_confirmations: 2
 ```
+
+### CH Setpoint Limit and Manual Flow Setpoint (opt-in)
+
+Logic in `ch_limit.h` (pure, no Arduino), wired in `processRequest()`:
+- `ch_setpoint_limit`: `max_temperature` and/or `number_id` (number wins once it has a state; outside 10..90 °C = no limit). Thermostat WRITE TSet (1) above the limit is lowered; MaxTSet (57) too with `limit_max_ch_setpoint` (default true), after its write confirmation. `mask_from_thermostat` echoes the thermostat's own value in the WRITE-ACK. `setHeatingTargetTemperature()` (climate override) is capped as well. Sensors: `thermostat_setpoint` (raw thermostat TSet), `active` (binary).
+- `manual_setpoint`: `switch_id` + `number_id`. While on, every thermostat TSet write is replaced by the number (capped by the limit); with `force_ch_enable` (default true) bit 8 is set in READ Status and the thermostat gets its own master flags back in the response (`restore_master_status_echo`). Optional `timeout` turns the switch off (`checkManualTimeout()` in `loop()`). Needs the thermostat connected: the gateway only rewrites its frames.
 
 ### Transparent Slave Parameters (opt-in)
 
@@ -459,7 +469,7 @@ logger:
 **TSet WRITE-DATA Caching** (Fixed):
 - **Problem**: `heating_target_temperature` stayed at 0 even though thermostat was setting it
 - **Root Cause**: Thermostats typically use WRITE (not READ) for TSet, and component only cached READ responses
-- **Solution**: `processRequest()` now caches both READ responses AND WRITE requests
+- **Solution**: `processRequest()` now caches READ responses and the sent WRITE requests
 - **Impact**: TSet and other setpoint sensors now update when thermostat sets them
 
 **BLOR Enhanced Logging** (Added):
@@ -471,7 +481,7 @@ logger:
 - **Status requests** are periodic and critical - they update `last_status_response_` which feeds all binary sensors
 - **Temperature reads** use smart caching - if thermostat requested the value recently (<1 min), cached value is used
 - **Temperature writes** happen immediately when climate entity target is changed, with immediate verification
-- The component forwards thermostat requests unchanged, except clearing the CH enable bit in Status while `heating_water_climate` is Off and `block_ch_when_off: true` (corrupt INVALID/TIMEOUT frames are dropped; frames failing `frame_validation` or unconfirmed protected writes are not forwarded)
+- The component forwards thermostat requests unchanged, except clearing the CH enable bit in Status while `heating_water_climate` is Off and `block_ch_when_off: true`, and the opt-in `ch_setpoint_limit` / `manual_setpoint` rewrites (corrupt INVALID/TIMEOUT frames are dropped; frames failing `frame_validation` or unconfirmed protected writes are not forwarded)
 
 ### Temperature Setpoint Verification
 

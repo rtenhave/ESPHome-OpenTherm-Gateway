@@ -1,6 +1,6 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
-from esphome.components import binary_sensor, sensor, climate, number
+from esphome.components import binary_sensor, sensor, climate, number, switch
 from esphome.const import (
     CONF_ID,
     CONF_INDEX,
@@ -28,7 +28,7 @@ import esphome.core as core
 CODEOWNERS = ["@sakrut"]
 # The C++ sources always include these platform headers, so load them even when
 # the user's YAML has no top-level sensor/binary_sensor/climate/button sections.
-AUTO_LOAD = ["sensor", "binary_sensor", "climate", "button", "number"]
+AUTO_LOAD = ["sensor", "binary_sensor", "climate", "button", "number", "switch"]
 # Component constants
 CONF_FLAME = "flame"
 CONF_CH_ACTIVE = "ch_active"
@@ -67,6 +67,20 @@ CONF_MASTER_OT_VERSION = "master_ot_version"
 CONF_SLAVE_OT_VERSION = "slave_ot_version"
 CONF_DROPPED_FRAMES = "dropped_frames"
 CONF_REJECTED_FRAMES = "rejected_frames"
+CONF_MISSED_RESPONSES = "missed_responses"
+# CH (flow temperature) setpoint limit
+CONF_CH_SETPOINT_LIMIT = "ch_setpoint_limit"
+CONF_MAX_TEMPERATURE = "max_temperature"
+CONF_NUMBER_ID = "number_id"
+CONF_LIMIT_MAX_CH_SETPOINT = "limit_max_ch_setpoint"
+CONF_MASK_FROM_THERMOSTAT = "mask_from_thermostat"
+CONF_THERMOSTAT_SETPOINT = "thermostat_setpoint"
+CONF_ACTIVE = "active"
+# Manual flow setpoint mode
+CONF_MANUAL_SETPOINT = "manual_setpoint"
+CONF_SWITCH_ID = "switch_id"
+CONF_FORCE_CH_ENABLE = "force_ch_enable"
+CONF_TIMEOUT = "timeout"
 CONF_FRAME_VALIDATION = "frame_validation"
 CONF_CHECK_SPARE_BITS = "check_spare_bits"
 CONF_CHECK_RESPONSE_ID = "check_response_id"
@@ -219,6 +233,44 @@ CONFIG_SCHEMA = cv.Schema({
         entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
         icon="mdi:alert-circle-outline",
     ),
+    cv.Optional(CONF_MISSED_RESPONSES): sensor.sensor_schema(
+        accuracy_decimals=0,
+        state_class=STATE_CLASS_TOTAL_INCREASING,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        icon="mdi:message-alert-outline",
+    ),
+    cv.Optional(CONF_CH_SETPOINT_LIMIT): cv.All(
+        cv.Schema({
+            # Fixed limit; also the fallback while number_id has no state yet
+            cv.Optional(CONF_MAX_TEMPERATURE): cv.float_range(min=10.0, max=90.0),
+            # Adjustable limit from Home Assistant (e.g. a template number)
+            cv.Optional(CONF_NUMBER_ID): cv.use_id(number.Number),
+            # Also lower thermostat writes of Max CH setpoint (Data-ID 57)
+            cv.Optional(CONF_LIMIT_MAX_CH_SETPOINT, default=True): cv.boolean,
+            # Reply to the thermostat with its own value instead of the limited one
+            cv.Optional(CONF_MASK_FROM_THERMOSTAT, default=False): cv.boolean,
+            cv.Optional(CONF_THERMOSTAT_SETPOINT): sensor.sensor_schema(
+                unit_of_measurement=UNIT_CELSIUS,
+                accuracy_decimals=1,
+                device_class=DEVICE_CLASS_TEMPERATURE,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
+            cv.Optional(CONF_ACTIVE): binary_sensor.binary_sensor_schema(
+                icon="mdi:thermometer-chevron-down",
+            ),
+        }),
+        cv.has_at_least_one_key(CONF_MAX_TEMPERATURE, CONF_NUMBER_ID),
+    ),
+    cv.Optional(CONF_MANUAL_SETPOINT): cv.Schema({
+        # Switch that turns manual mode on/off (e.g. a template switch)
+        cv.Required(CONF_SWITCH_ID): cv.use_id(switch.Switch),
+        # Number holding the manual flow setpoint in °C (10-90; capped by ch_setpoint_limit)
+        cv.Required(CONF_NUMBER_ID): cv.use_id(number.Number),
+        # Gateway sets the CH enable flag itself while manual mode is on (wins over block_ch_when_off)
+        cv.Optional(CONF_FORCE_CH_ENABLE, default=True): cv.boolean,
+        # Switch manual mode off automatically after this time (omit for no timeout)
+        cv.Optional(CONF_TIMEOUT): cv.positive_time_period_milliseconds,
+    }),
     cv.Optional(CONF_REJECTED_FRAMES): sensor.sensor_schema(
         accuracy_decimals=0,
         state_class=STATE_CLASS_TOTAL_INCREASING,
@@ -349,6 +401,37 @@ async def to_code(config):
     if CONF_REJECTED_FRAMES in config:
         sens = await sensor.new_sensor(config[CONF_REJECTED_FRAMES])
         cg.add(var.set_rejected_frames_sensor(sens))
+    if CONF_MISSED_RESPONSES in config:
+        sens = await sensor.new_sensor(config[CONF_MISSED_RESPONSES])
+        cg.add(var.set_missed_responses_sensor(sens))
+
+    # CH setpoint limit
+    if CONF_CH_SETPOINT_LIMIT in config:
+        limit_conf = config[CONF_CH_SETPOINT_LIMIT]
+        if CONF_MAX_TEMPERATURE in limit_conf:
+            cg.add(var.set_ch_limit_default(limit_conf[CONF_MAX_TEMPERATURE]))
+        if CONF_NUMBER_ID in limit_conf:
+            num = await cg.get_variable(limit_conf[CONF_NUMBER_ID])
+            cg.add(var.set_ch_limit_number(num))
+        cg.add(var.set_ch_limit_max_tset(limit_conf[CONF_LIMIT_MAX_CH_SETPOINT]))
+        cg.add(var.set_ch_limit_mask_ack(limit_conf[CONF_MASK_FROM_THERMOSTAT]))
+        if CONF_THERMOSTAT_SETPOINT in limit_conf:
+            sens = await sensor.new_sensor(limit_conf[CONF_THERMOSTAT_SETPOINT])
+            cg.add(var.set_thermostat_ch_setpoint_sensor(sens))
+        if CONF_ACTIVE in limit_conf:
+            sens = await binary_sensor.new_binary_sensor(limit_conf[CONF_ACTIVE])
+            cg.add(var.set_ch_limit_active_sensor(sens))
+
+    # Manual flow setpoint mode
+    if CONF_MANUAL_SETPOINT in config:
+        manual_conf = config[CONF_MANUAL_SETPOINT]
+        sw = await cg.get_variable(manual_conf[CONF_SWITCH_ID])
+        cg.add(var.set_manual_switch(sw))
+        num = await cg.get_variable(manual_conf[CONF_NUMBER_ID])
+        cg.add(var.set_manual_number(num))
+        cg.add(var.set_manual_force_ch_enable(manual_conf[CONF_FORCE_CH_ENABLE]))
+        if CONF_TIMEOUT in manual_conf:
+            cg.add(var.set_manual_timeout(int(manual_conf[CONF_TIMEOUT].total_milliseconds)))
 
     validation = config[CONF_FRAME_VALIDATION]
     cg.add(var.set_check_spare_bits(validation[CONF_CHECK_SPARE_BITS]))
@@ -430,4 +513,5 @@ async def to_code(config):
             cg.add(var.set_room_climate_external_sensor(ext_sensor))
     
     # Add library dependencies
-    cg.add_library("ihormelnyk/OpenTherm Library", "1.1.4")
+    # OpenTherm Library 1.1.4 is vendored here (opentherm_lib.h/.cpp) with interrupt-safe
+    # frame transmission on ESP32; no external library dependency.

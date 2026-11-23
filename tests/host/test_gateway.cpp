@@ -338,6 +338,123 @@ static void climate_off_survives_reboot()
   fake_preferences.clear();
 }
 
+// ---- CH setpoint limit and manual flow setpoint ----
+
+struct TestNumber : number::Number
+{
+  explicit TestNumber(float value) { state = value; }
+
+protected:
+  void control(float value) override { state = value; }
+};
+
+struct ManualGateway : Gateway
+{
+  switch_::Switch manual_switch;
+  TestNumber manual_setpoint{35.0f};
+
+  ManualGateway()
+  {
+    component.set_manual_switch(&manual_switch);
+    component.set_manual_number(&manual_setpoint);
+    start();
+  }
+};
+
+static void limit_lowers_tset_above_limit_only()
+{
+  Gateway gw;
+  gw.component.set_ch_limit_default(40.0f);
+  gw.start();
+  CHECK(gw.relay(frame(WRITE_DATA, 1, 0x3700)) == std::vector<unsigned long>{frame(WRITE_DATA, 1, 0x2800)});
+  CHECK(gw.forwards(frame(WRITE_DATA, 1, 0x1E00))); // 30 °C passes
+  CHECK(gw.forwards(frame(WRITE_DATA, 1, 0x0000))); // heating off passes
+  CHECK(gw.forwards(frame(WRITE_DATA, 16, 0x3C00))); // other setpoints are not limited
+}
+
+static void limit_number_overrides_default()
+{
+  Gateway gw;
+  TestNumber limit{35.0f};
+  gw.component.set_ch_limit_default(50.0f);
+  gw.component.set_ch_limit_number(&limit);
+  gw.start();
+  CHECK(gw.relay(frame(WRITE_DATA, 1, 0x2D00)) == std::vector<unsigned long>{frame(WRITE_DATA, 1, 0x2300)});
+}
+
+static void limited_max_tset_is_confirmed_first_then_lowered()
+{
+  Gateway gw;
+  gw.component.set_ch_limit_default(45.0f);
+  gw.start();
+  // MaxTSet is a protected write: held until repeated, validated on the thermostat's own value
+  CHECK(gw.relay(frame(WRITE_DATA, 57, 0x5000)).empty());
+  CHECK(gw.relay(frame(WRITE_DATA, 57, 0x5000)) == std::vector<unsigned long>{frame(WRITE_DATA, 57, 0x2D00)});
+}
+
+static void corrupted_tset_is_rejected_before_limiting()
+{
+  Gateway gw;
+  gw.component.set_ch_limit_default(40.0f);
+  gw.start();
+  // Spare bits set: rejected, never rewritten into a frame with fresh (valid) parity
+  CHECK(gw.relay(frame(WRITE_DATA, 1, 0x3700) ^ 0x81000000).empty());
+}
+
+static void manual_replaces_tset_and_forces_ch_enable()
+{
+  ManualGateway gw;
+  gw.manual_switch.turn_on();
+  CHECK(gw.relay(frame(WRITE_DATA, 1, 0x0A00)) == std::vector<unsigned long>{frame(WRITE_DATA, 1, 0x2300)});
+
+  // Thermostat asks DHW only; the boiler gets CH enable, the thermostat sees its own flags back
+  CHECK(gw.relay(frame(READ_DATA, 0, 0x0200)) == std::vector<unsigned long>{frame(READ_DATA, 0, 0x0300)});
+  CHECK(bus.to_thermostat == std::vector<unsigned long>{frame(READ_ACK, 0, 0x0200)});
+}
+
+static void manual_is_capped_by_limit()
+{
+  ManualGateway gw;
+  gw.component.set_ch_limit_default(30.0f);
+  gw.manual_switch.turn_on();
+  CHECK(gw.relay(frame(WRITE_DATA, 1, 0x0A00)) == std::vector<unsigned long>{frame(WRITE_DATA, 1, 0x1E00)});
+}
+
+static void manual_off_leaves_thermostat_in_control()
+{
+  ManualGateway gw;
+  CHECK(gw.forwards(frame(WRITE_DATA, 1, 0x0A00)));
+  CHECK(gw.forwards(frame(READ_DATA, 0, 0x0200)));
+}
+
+static void manual_wins_over_block_ch_when_off()
+{
+  ClimateGateway gw(climate::CLIMATE_MODE_OFF);
+  switch_::Switch manual_switch;
+  TestNumber manual_setpoint{35.0f};
+  gw.component.set_manual_switch(&manual_switch);
+  gw.component.set_manual_number(&manual_setpoint);
+
+  manual_switch.turn_on();
+  CHECK(gw.relay(frame(READ_DATA, 0, 0x0200)) == std::vector<unsigned long>{frame(READ_DATA, 0, 0x0300)});
+
+  manual_switch.turn_off(); // climate Off blocks CH again
+  CHECK(gw.relay(frame(READ_DATA, 0, 0x0300)) == std::vector<unsigned long>{frame(READ_DATA, 0, 0x0200)});
+}
+
+static void silent_boiler_counts_missed_not_rejected()
+{
+  Gateway gw;
+  sensor::Sensor missed;
+  gw.component.set_missed_responses_sensor(&missed);
+  gw.start();
+  bus.boiler = [](unsigned long) { return 0ul; };
+  gw.relay(frame(READ_DATA, 25, 0));
+  CHECK(bus.to_thermostat.empty());
+  CHECK(gw.rejectedCount() == 0);
+  CHECK(missed.state == 1);
+}
+
 int main()
 {
   normal_traffic_is_never_rejected();
@@ -361,6 +478,15 @@ int main()
   status_relayed_before_climate_setup_is_unchanged();
   climate_off_survives_reboot();
   climate_off_is_not_persisted_without_opt_in();
+  limit_lowers_tset_above_limit_only();
+  limit_number_overrides_default();
+  limited_max_tset_is_confirmed_first_then_lowered();
+  corrupted_tset_is_rejected_before_limiting();
+  manual_replaces_tset_and_forces_ch_enable();
+  manual_is_capped_by_limit();
+  manual_off_leaves_thermostat_in_control();
+  manual_wins_over_block_ch_when_off();
+  silent_boiler_counts_missed_not_rejected();
 
   std::printf(failures ? "%d check(s) failed\n" : "all host tests passed\n", failures);
   return failures ? 1 : 0;

@@ -3,7 +3,16 @@
 #include "esphome/core/component.h"
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
+#include "esphome/components/number/number.h"
+#include "esphome/components/switch/switch.h"
+// Host tests put a fake OpenTherm.h on the include path; on the device the vendored
+// OpenTherm Library 1.1.4 (with interrupt-safe transmission on ESP32) is used.
+#if __has_include("OpenTherm.h")
 #include "OpenTherm.h"
+#else
+#include "opentherm_lib.h"
+#endif
+#include "ch_limit.h"
 #include "opentherm_climate.h"
 #include "opentherm_number.h"
 #include <map>
@@ -67,6 +76,25 @@ namespace esphome
       void set_dropped_frames_sensor(sensor::Sensor *sensor) { dropped_frames_sensor_ = sensor; }
       void set_rejected_frames_sensor(sensor::Sensor *sensor) { rejected_frames_sensor_ = sensor; }
       void set_block_ch_when_off(bool block) { block_ch_when_off_ = block; }
+      void set_missed_responses_sensor(sensor::Sensor *sensor) { missed_responses_sensor_ = sensor; }
+
+      // CH (flow temperature) setpoint limit
+      void set_ch_limit_default(float limit) { ch_limit_default_ = limit; }
+      void set_ch_limit_number(number::Number *number) { ch_limit_number_ = number; }
+      void set_ch_limit_max_tset(bool enabled) { ch_limit_max_tset_ = enabled; }
+      void set_ch_limit_mask_ack(bool enabled) { ch_limit_mask_ack_ = enabled; }
+      void set_thermostat_ch_setpoint_sensor(sensor::Sensor *sensor) { thermostat_ch_setpoint_sensor_ = sensor; }
+      void set_ch_limit_active_sensor(binary_sensor::BinarySensor *sensor) { ch_limit_active_sensor_ = sensor; }
+      // Active limit in °C, or NAN when no valid limit is configured
+      float getChLimit() const;
+
+      // Manual flow setpoint mode
+      void set_manual_switch(switch_::Switch *sw) { manual_switch_ = sw; }
+      void set_manual_number(number::Number *number) { manual_number_ = number; }
+      void set_manual_force_ch_enable(bool enabled) { manual_force_ch_enable_ = enabled; }
+      void set_manual_timeout(uint32_t timeout_ms) { manual_timeout_ms_ = timeout_ms; }
+      // Manual setpoint in °C when manual mode is on and the value is valid, otherwise NAN
+      float getManualSetpoint() const;
 
       // Frame validation
       void set_check_spare_bits(bool check) { check_spare_bits_ = check; }
@@ -139,6 +167,7 @@ namespace esphome
       sensor::Sensor *slave_ot_version_sensor_{nullptr};
       sensor::Sensor *dropped_frames_sensor_{nullptr};
       sensor::Sensor *rejected_frames_sensor_{nullptr};
+      sensor::Sensor *missed_responses_sensor_{nullptr};
 
       // Binary Sensors
       binary_sensor::BinarySensor *flame_{nullptr};
@@ -211,6 +240,28 @@ namespace esphome
       uint32_t dropped_frames_{0};
       // Frames with valid parity rejected by checkThermostatWrite/isValidReply/spare bits
       uint32_t rejected_frames_{0};
+      // Appliance did not answer a relayed or own request at all (response 0)
+      uint32_t missed_responses_{0};
+
+      // CH setpoint limit
+      float ch_limit_default_{NAN};
+      number::Number *ch_limit_number_{nullptr};
+      bool ch_limit_max_tset_{true};
+      bool ch_limit_mask_ack_{false};
+      sensor::Sensor *thermostat_ch_setpoint_sensor_{nullptr};
+      binary_sensor::BinarySensor *ch_limit_active_sensor_{nullptr};
+      float last_thermostat_tset_{NAN};  // What the thermostat last asked for (before limit / manual)
+      bool ch_limit_active_{false};      // Last thermostat TSet write was above the limit
+      bool ch_limit_seen_tset_{false};   // At least one thermostat TSet write intercepted
+
+      // Manual flow setpoint mode
+      switch_::Switch *manual_switch_{nullptr};
+      number::Number *manual_number_{nullptr};
+      bool manual_force_ch_enable_{true};
+      uint32_t manual_timeout_ms_{0};    // 0 = no automatic switch-off
+      unsigned long manual_on_since_{0};
+      bool manual_was_on_{false};
+      void checkManualTimeout();
       bool check_spare_bits_{true};
       bool block_ch_when_off_{false};
       bool check_response_id_{true};

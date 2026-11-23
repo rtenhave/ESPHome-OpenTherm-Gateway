@@ -31,3 +31,5 @@ jobs:
       - run: esphome compile build.yaml
       - run: esphome compile tests/minimal_hub/minimal_hub_test.yaml
       - run: esphome compile tests/tsp/tsp_test.yaml
+      - run: g++ -std=c++17 -Wall -Wextra -I components/opentherm tests/ch_limit_unit/ch_limit_test.cpp -o ch_limit_test && ./ch_limit_test
+      - run: esphome compile tests/ch_setpoint_limit/ch_setpoint_limit_test.yaml

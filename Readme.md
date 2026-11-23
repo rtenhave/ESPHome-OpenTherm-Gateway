@@ -9,6 +9,8 @@ An ESPHome external component for OpenTherm boilers using [Ihor Melnyk's adapter
 - ✅ **Monitor**: Status (flame, heating, DHW, fault), temperatures, pressure, modulation
 - ✅ **Control**: Override heating/DHW temperature setpoints via Home Assistant
 - ✅ **Block heating**: Opt-in `block_ch_when_off`: heating climate Off blocks CH regardless of thermostat
+- ✅ **Flow temperature limit**: Opt-in `ch_setpoint_limit` caps the CH setpoint the thermostat sends (heat pumps: better COP)
+- ✅ **Manual flow setpoint**: Opt-in `manual_setpoint` switch replaces the thermostat's setpoint and can request heating itself
 - ✅ **Smart persistence**: User-set temperatures don't reset (fixed for heating curves)
 - ✅ **Diagnostics**: Max setpoints, OEM fault/diagnostic codes, OpenTherm versions
 - ✅ **Reset button**: Remote BLOR (Boiler Lock-Out Reset) command
@@ -74,6 +76,8 @@ opentherm:
     name: "Dropped Frames"  # Corrupt thermostat frames not forwarded to boiler
   rejected_frames:
     name: "Rejected Frames"  # Parity-valid frames failing frame_validation
+  missed_responses:
+    name: "Missed Responses"  # Boiler did not answer at all
   heating_target_temperature:
     name: "Heating Target"  # What boiler actually uses
   room_temperature:
@@ -149,6 +153,82 @@ button:
     icon: "mdi:restart-alert"
 ```
 
+## CH Setpoint Limit (flow temperature cap)
+
+The thermostat stays in control, but any flow temperature it requests above the limit is lowered before it reaches the appliance. Useful for heat pumps, where a lower flow temperature means a better COP.
+
+```yaml
+number:
+  - platform: template
+    id: flow_limit
+    name: "Max flow temperature"
+    min_value: 25
+    max_value: 60
+    step: 0.5
+    initial_value: 40
+    optimistic: true
+    restore_value: true
+
+opentherm:
+  # ...pins...
+  ch_setpoint_limit:
+    max_temperature: 40          # fixed limit / fallback (10-90 °C)
+    number_id: flow_limit        # optional: adjustable from Home Assistant
+    limit_max_ch_setpoint: true  # also lower writes of Max CH setpoint (Data-ID 57)
+    mask_from_thermostat: false  # true: ACK to thermostat carries its own value
+    thermostat_setpoint:
+      name: "Thermostat requested flow setpoint"
+    active:
+      name: "Flow limit active"
+```
+
+- Only thermostat `WRITE-DATA` frames for Data-ID 1 (TSet) and, optionally, 57 (MaxTSet) are changed; all other traffic is relayed untouched.
+- Requests at or below the limit, including 0 (heating off), pass unchanged.
+- An invalid limit (outside 10-90 °C, or no value) disables limiting: the gateway falls back to plain relaying.
+- `frame_validation` runs first, on the thermostat's own frame; only a frame that passes is limited. A changed MaxTSet write is confirmed (`write_confirmations`) before it is lowered.
+- Overrides via `heating_water_climate` are capped by the same limit.
+- `heating_target_temperature` shows what the appliance actually received.
+
+The clamp logic lives in `components/opentherm/ch_limit.h` and has a host unit test:
+`g++ -std=c++17 -I components/opentherm tests/ch_limit_unit/ch_limit_test.cpp -o t && ./t`
+
+## Manual Flow Setpoint
+
+With the manual switch on, every TSet write from the thermostat is replaced by your own setpoint (still capped by `ch_setpoint_limit`). With `force_ch_enable`, the gateway also sets the CH enable flag in the Status request, so the appliance heats even when the thermostat does not ask for heat. The thermostat gets its own status flags echoed back.
+
+```yaml
+number:
+  - platform: template
+    id: manual_flow_setpoint
+    name: "Manual flow setpoint"
+    min_value: 20
+    max_value: 60
+    step: 0.5
+    initial_value: 35
+    optimistic: true
+    restore_value: true
+
+switch:
+  - platform: template
+    id: manual_flow
+    name: "Manual flow temperature"
+    optimistic: true
+    restore_mode: ALWAYS_OFF     # back to thermostat control after a reboot
+
+opentherm:
+  # ...pins...
+  manual_setpoint:
+    switch_id: manual_flow
+    number_id: manual_flow_setpoint
+    force_ch_enable: true        # gateway requests heating itself while on
+    timeout: 4h                  # optional: switch off automatically
+```
+
+- Manual mode wins over `block_ch_when_off`: with `force_ch_enable` the CH enable flag is set even while the heating climate is Off.
+- Manual mode only works while the thermostat is connected: the gateway changes the thermostat's frames and does not talk to the appliance on its own.
+- A manual value outside 10-90 °C (or no value) is ignored and the thermostat stays in control.
+- `thermostat_setpoint` keeps showing what the thermostat asked for; `heating_target_temperature` shows what the appliance received.
+
 ## Wiring (Gateway Mode)
 
 ```
@@ -223,6 +303,7 @@ opentherm:
 
 - A changed WRITE to a persistent boiler parameter (Data-ID 11, 13, 14, 56, 57 or >=128) reaches the boiler only after `write_confirmations` identical frames within 30 s (per TSP index for Data-ID 11). The first frame gets no answer; the thermostat retries. TSet (1) is rewritten every cycle and commands (4) are one-shot, so they are not held.
 - Rejected frames are not forwarded or answered, logged at WARN and counted in `rejected_frames`.
+- A request the boiler does not answer at all is counted in `missed_responses` (relayed and the gateway's own reads). Many misses point to timing or wiring on the boiler side; see Troubleshooting.
 
 ### Transparent Slave Parameters (TSP)
 
@@ -285,6 +366,12 @@ Look for:
 - `Setting X temperature` - Writes
 - `X setpoint verified` - Verification
 
+### Many missed responses
+
+`missed_responses` counts requests the boiler did not answer. The library bit-bangs the 1 kbit/s signal, so interrupt latency matters:
+- Keep logging at DEBUG; VERBOSE adds log output on every frame. `logger: baud_rate: 0` disables serial logging (API logs keep working).
+- `wifi: power_save_mode: none` and a decent WiFi signal reduce radio activity during frames.
+
 ## Hardware
 
 **Adapters:**
@@ -305,7 +392,7 @@ Look for:
 
 **Dependencies:**
 - ESPHome 2022.5.0+ (tested 2025.12.4)
-- OpenTherm Library 1.1.4 (auto-installed)
+- OpenTherm Library 1.1.4, vendored as `components/opentherm/opentherm_lib.{h,cpp}` (MIT); on ESP32 frame transmission runs with interrupts disabled for exact bit timing
 - ESP8266 or ESP32
 
 ## Documentation
