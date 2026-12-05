@@ -42,7 +42,24 @@ P MGS-TYPE SPARE DATA-ID  DATA-VALUE
 #define OpenTherm_h
 
 #include <stdint.h>
+#include <stddef.h>
+
+// ESPHome-OpenTherm-Gateway change: physical layer selectable at build time.
+// OPENTHERM_USE_RMT (set by the component's `driver: rmt`, ESP32 only) moves the bit timing
+// into the ESP32's RMT peripheral (opentherm_rmt.cpp) and needs no Arduino framework.
+// Without it, the original bit-banged implementation below (Arduino) is used.
+#if __has_include("esphome/core/defines.h")
+#include "esphome/core/defines.h"
+#endif
+
+#ifdef OPENTHERM_USE_RMT
+#include <esp_attr.h>
+typedef uint8_t byte;
+struct rmt_channel_t;
+struct rmt_encoder_t;
+#else
 #include <Arduino.h>
+#endif
 
 enum OpenThermResponseStatus {
 	NONE,
@@ -54,17 +71,17 @@ enum OpenThermResponseStatus {
 
 enum OpenThermMessageType {
 	/*  Master to Slave */
-	READ_DATA       = B000,
+	READ_DATA       = 0b000,
 	READ            = READ_DATA, // for backwared compatibility
-	WRITE_DATA      = B001,
+	WRITE_DATA      = 0b001,
 	WRITE           = WRITE_DATA, // for backwared compatibility
-	INVALID_DATA    = B010,
-	RESERVED        = B011,
+	INVALID_DATA    = 0b010,
+	RESERVED        = 0b011,
 	/* Slave to Master */
-	READ_ACK        = B100,
-	WRITE_ACK       = B101,
-	DATA_INVALID    = B110,
-	UNKNOWN_DATA_ID = B111
+	READ_ACK        = 0b100,
+	WRITE_ACK       = 0b101,
+	DATA_INVALID    = 0b110,
+	UNKNOWN_DATA_ID = 0b111
 };
 
 typedef OpenThermMessageType OpenThermRequestType; // for backwared compatibility
@@ -148,7 +165,9 @@ public:
 	bool isReady();
 	unsigned long sendRequest(unsigned long request);
 	bool sendResponse(unsigned long request);
+#ifndef OPENTHERM_USE_RMT
 	bool sendRequestAync(unsigned long request);
+#endif
 	unsigned long buildRequest(OpenThermMessageType type, OpenThermMessageID id, unsigned int data);
 	unsigned long buildResponse(OpenThermMessageType type, OpenThermMessageID id, unsigned int data);
 	unsigned long getLastResponse();
@@ -210,6 +229,30 @@ private:
 	void sendBit(bool high);
 	void(*handleInterruptCallback)();
 	void(*processResponseCallback)(unsigned long, OpenThermResponseStatus);
+
+#ifdef OPENTHERM_USE_RMT
+public:
+	// Called from the RMT receive-done interrupt (opentherm_rmt.cpp)
+	void rmtReceiveDone(size_t numSymbols);
+
+private:
+	static constexpr size_t RMT_RX_SYMBOLS = 64;
+	rmt_channel_t *rmtTx = nullptr;
+	rmt_channel_t *rmtRx = nullptr;
+	rmt_encoder_t *rmtEncoder = nullptr;
+	bool rmtOk = false;
+	bool rxArmed = false;
+	volatile bool rxDone = false;
+	volatile size_t rxCount = 0;
+	uint32_t rxFilterNs = 0;
+	alignas(4) uint32_t rxSymbols[RMT_RX_SYMBOLS]; // rmt_symbol_word_t
+
+	bool rmtSetup();
+	bool rmtArm();
+	void rmtAbortReceive();
+	bool rmtTransmit(unsigned long frame);
+	unsigned long rmtTakeFrame(bool &decoded);
+#endif
 };
 
 #ifndef ICACHE_RAM_ATTR

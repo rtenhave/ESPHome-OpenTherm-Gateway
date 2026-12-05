@@ -33,3 +33,5 @@ jobs:
       - run: esphome compile tests/tsp/tsp_test.yaml
       - run: g++ -std=c++17 -Wall -Wextra -I components/opentherm tests/ch_limit_unit/ch_limit_test.cpp -o ch_limit_test && ./ch_limit_test
       - run: esphome compile tests/ch_setpoint_limit/ch_setpoint_limit_test.yaml
+      - run: g++ -std=c++17 -Wall -Wextra -I components/opentherm tests/manchester_unit/manchester_test.cpp -o manchester_test && ./manchester_test
+      - run: esphome compile tests/esp32c6_rmt/esp32c6_rmt_test.yaml

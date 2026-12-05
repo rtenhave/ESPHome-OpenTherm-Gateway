@@ -245,6 +245,18 @@ opentherm:
 - `slave_in_pin` (12/D6) → Thermostat OUT
 - `slave_out_pin` (13/D7) → Thermostat IN
 
+### Physical layer driver (`driver`)
+
+```yaml
+opentherm:
+  driver: rmt      # default on ESP32 chips with RMT; "bitbang" otherwise
+```
+
+- `rmt`: the ESP32's RMT peripheral sends and times every half-bit in hardware, so WiFi, Thread, flash writes and other interrupts can't disturb the signal, also on single-core chips (ESP32-C6, H2, C3). Works with the ESP-IDF framework (no Arduino needed) and with Arduino. Uses 2 RMT TX + 2 RX channels: all of them on an ESP32-C6/C3, so other RMT users (`remote_transmitter`, `remote_receiver`, `esp32_rmt_led_strip`) don't fit there.
+- `bitbang`: the original OpenTherm Library, Arduino framework only (ESP8266 and ESP32). On ESP32 frame transmission runs with interrupts disabled.
+
+ESP32-C6 example (ESP-IDF, hand-wired shields): [`example_weheat_flint_c6.yaml`](example_weheat_flint_c6.yaml). Avoid the C6 strapping pins 4, 5, 8, 9, 15, USB 12/13 and UART0 16/17.
+
 ## How It Works
 
 ### Temperature Control with Heating Curves
@@ -368,7 +380,7 @@ Look for:
 
 ### Many missed responses
 
-`missed_responses` counts requests the boiler did not answer. The library bit-bangs the 1 kbit/s signal, so interrupt latency matters:
+`missed_responses` counts requests the boiler did not answer. With `driver: bitbang` the 1 kbit/s signal is timed in software, so interrupt latency matters (`driver: rmt` on ESP32 avoids this):
 - Keep logging at DEBUG; VERBOSE adds log output on every frame. `logger: baud_rate: 0` disables serial logging (API logs keep working).
 - `wifi: power_save_mode: none` and a decent WiFi signal reduce radio activity during frames.
 
@@ -386,14 +398,14 @@ Look for:
 
 **Architecture:**
 - Gateway mode: Master (to boiler) + Slave (from thermostat)
-- Interrupt-driven (`IRAM_ATTR`)
+- Physical layer: ESP32 RMT peripheral (`driver: rmt`) or interrupt-driven bit-banging (`driver: bitbang`)
 - Smart caching with timeout & rate limiting
 - Response processing in `loop()` (not interrupt)
 
 **Dependencies:**
 - ESPHome 2022.5.0+ (tested 2025.12.4)
-- OpenTherm Library 1.1.4, vendored as `components/opentherm/opentherm_lib.{h,cpp}` (MIT); on ESP32 frame transmission runs with interrupts disabled for exact bit timing
-- ESP8266 or ESP32
+- OpenTherm Library 1.1.4, vendored as `components/opentherm/opentherm_lib.{h,cpp}` (MIT); its physical layer is replaced by `opentherm_rmt.cpp` with `driver: rmt`
+- ESP8266 (Arduino) or ESP32 (ESP-IDF or Arduino; ESP-IDF needs `driver: rmt`)
 
 ## Documentation
 

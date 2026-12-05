@@ -1,5 +1,10 @@
 #include "opentherm_component.h"
 #include "esphome/core/log.h"
+// millis()/delay() from ESPHome, so the component builds without the Arduino framework
+// (host tests bring their own in the component.h stub)
+#if __has_include("esphome/core/hal.h")
+#include "esphome/core/hal.h"
+#endif
 
 namespace esphome
 {
@@ -69,6 +74,14 @@ namespace esphome
       // Start OpenTherm communication
       ot_->begin(handleInterrupt);
       slave_ot_->begin(slaveHandleInterrupt, processRequest);
+#ifdef OPENTHERM_USE_RMT
+      if (ot_->status == OpenThermStatus::NOT_INITIALIZED || slave_ot_->status == OpenThermStatus::NOT_INITIALIZED)
+      {
+        ESP_LOGE(TAG, "OpenTherm RMT setup failed (see opentherm.rmt errors); gateway not started");
+        mark_failed();
+        return;
+      }
+#endif
 
       // Setup climate controllers
       if (hot_water_climate_ != nullptr)

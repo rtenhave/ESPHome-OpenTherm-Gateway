@@ -1,0 +1,136 @@
+# attic-wecontrol: OpenTherm gateway for a Weheat Flint on an ESP32-C6
+# Hardware: ESP32-C6 board + DIYLESS Master & Slave OpenTherm Shields, wired by hand
+#           (no C6 board has the D1 mini layout). Connect 5V, GND and the four signal pins.
+# Driver:   RMT peripheral: the hardware times every bit, so WiFi on the single C6 core
+#           can't disturb the OpenTherm signal. ESP-IDF framework (no Arduino needed).
+#
+# Pins: CHECK AGAINST YOUR BOARD'S PINOUT before flashing. Avoid on the ESP32-C6:
+#   strapping pins 4, 5, 8, 9, 15 - USB 12, 13 - UART0 16, 17 - flash 24..30
+#   and any pin your board uses for an LED or button.
+
+esphome:
+  name: attic-wecontrol
+  friendly_name: attic-wecontrol
+
+esp32:
+  variant: esp32c6
+  flash_size: 4MB          # fine for boards with 4 MB or more
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG             # not VERBOSE in normal use
+  baud_rate: 0             # no serial logging; logs over WiFi keep working
+
+api:
+  encryption:
+    key: !secret wecontrol_api_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  power_save_mode: none
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: attic-wecontrol Fallback Hotspot
+    password: !secret wecontrol_ap_password
+
+captive_portal:
+
+external_components:
+  - source: github://rtenhave/ESPHome-OpenTherm-Gateway@ch-setpoint-limit
+    components: [ opentherm ]
+    refresh: 0s
+
+# Limit adjustable from Home Assistant, remembered across reboots
+number:
+  - platform: template
+    id: flow_limit
+    name: "Max aanvoertemperatuur"
+    icon: mdi:thermometer-chevron-down
+    unit_of_measurement: "°C"
+    min_value: 10
+    max_value: 40
+    step: 0.1
+    initial_value: 28
+    optimistic: true
+    restore_value: true
+    mode: box
+
+  # Handmatige aanvoertemperatuur (alleen actief als de switch aan staat)
+  - platform: template
+    id: manual_flow_setpoint
+    name: "Handmatig aanvoersetpoint"
+    icon: mdi:thermometer-water
+    unit_of_measurement: "°C"
+    min_value: 10
+    max_value: 40
+    step: 0.1
+    initial_value: 28
+    optimistic: true
+    restore_value: true
+    mode: box
+
+switch:
+  - platform: template
+    id: manual_flow
+    name: "Handmatige aanvoertemperatuur"
+    icon: mdi:hand-back-right
+    optimistic: true
+    restore_mode: ALWAYS_OFF   # na een herstart altijd terug naar de thermostaat
+
+opentherm:
+  id: opentherm_gateway
+  driver: rmt                  # default on ESP32; bitbang needs the Arduino framework
+  in_pin: 2                    # Master shield IN  (from the Flint)
+  out_pin: 3                   # Master shield OUT (to the Flint)
+  slave_in_pin: 6              # Slave shield IN   (from the thermostat)
+  slave_out_pin: 7             # Slave shield OUT  (to the thermostat)
+
+  ch_setpoint_limit:
+    max_temperature: 40          # fallback while flow_limit has no value yet
+    number_id: flow_limit
+    limit_max_ch_setpoint: true  # also lower thermostat writes of Data-ID 57
+    mask_from_thermostat: false  # true = thermostat sees its own value in the ACK
+    thermostat_setpoint:
+      name: "Thermostaat gevraagde aanvoertemperatuur"
+    active:
+      name: "Aanvoerbegrenzing actief"
+
+  manual_setpoint:
+    switch_id: manual_flow
+    number_id: manual_flow_setpoint
+    force_ch_enable: true        # gateway vraagt zelf verwarming aan
+#    timeout: 12h                # optioneel: daarna automatisch uit
+
+  missed_responses:
+    name: "Flint geen antwoord"
+  rejected_frames:
+    name: "OpenTherm geweigerde frames"
+  dropped_frames:
+    name: "OpenTherm verloren frames"
+
+  heating_target_temperature:
+    name: "Aanvoer setpoint naar Flint"
+  boiler_temperature:
+    name: "Aanvoertemperatuur"
+  return_temperature:
+    name: "Retourtemperatuur"
+  modulation:
+    name: "Modulatie"
+
+  ch_active:
+    name: "Verwarming actief"
+  fault:
+    name: "Storing"
+
+  room_temperature:
+    name: "Thermostaat gemeten temperatuur"
+  room_setpoint:
+    name: "Thermostaat doeltemperatuur"
+
+  # Beide samen als thermostaatkaart in HA (alleen-lezen)
+  room_climate:
+    name: "Thermostaat"

@@ -35,6 +35,10 @@ Copyright 2018, Ihor Melnyk
 #if !__has_include("OpenTherm.h")
 #include "opentherm_lib.h"
 
+// ESPHome-OpenTherm-Gateway change: with OPENTHERM_USE_RMT the physical layer (begin ... process,
+// end) comes from opentherm_rmt.cpp; the protocol helpers below are shared.
+#ifndef OPENTHERM_USE_RMT
+
 // ESPHome-OpenTherm-Gateway change: keep frame transmission free of interrupts on ESP32.
 // Arduino's noInterrupts()/interrupts() don't nest on ESP32 (the library itself calls interrupts()),
 // so a dedicated spinlock critical section is used. A frame takes ~34 ms, well below the
@@ -47,6 +51,8 @@ static portMUX_TYPE ot_send_mux = portMUX_INITIALIZER_UNLOCKED;
 #define OT_SEND_BEGIN()
 #define OT_SEND_END()
 #endif
+
+#endif // !OPENTHERM_USE_RMT
 
 OpenTherm::OpenTherm(int inPin, int outPin, bool isSlave):
 	status(OpenThermStatus::NOT_INITIALIZED),
@@ -61,6 +67,7 @@ OpenTherm::OpenTherm(int inPin, int outPin, bool isSlave):
 {
 }
 
+#ifndef OPENTHERM_USE_RMT
 void OpenTherm::begin(void(*handleInterruptCallback)(void), void(*processResponseCallback)(unsigned long, OpenThermResponseStatus))
 {
 	pinMode(inPin, INPUT);
@@ -259,6 +266,7 @@ void OpenTherm::process()
 		}
 	}
 }
+#endif // !OPENTHERM_USE_RMT
 
 bool OpenTherm::parity(unsigned long frame) //odd parity
 {
@@ -316,11 +324,13 @@ bool OpenTherm::isValidRequest(unsigned long request)
 	return msgType == READ_DATA || msgType == WRITE_DATA;
 }
 
+#ifndef OPENTHERM_USE_RMT
 void OpenTherm::end() {
 	if (this->handleInterruptCallback != NULL) {
 		detachInterrupt(digitalPinToInterrupt(inPin));
 	}
 }
+#endif
 
 const char *OpenTherm::statusToString(OpenThermResponseStatus status)
 {

@@ -1,6 +1,7 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import binary_sensor, sensor, climate, number, switch
+from esphome.core import CORE
 from esphome.const import (
     CONF_ID,
     CONF_INDEX,
@@ -51,6 +52,9 @@ CONF_ROOM_CLIMATE = "room_climate"
 CONF_CURRENT_TEMPERATURE_SENSOR = "current_temperature_sensor"
 CONF_READ_SENSORS = "read_sensors"
 CONF_MESSAGE_ID = "message_id"
+CONF_DRIVER = "driver"
+DRIVER_RMT = "rmt"
+DRIVER_BITBANG = "bitbang"
 CONF_IN_PIN = "in_pin"
 CONF_OUT_PIN = "out_pin"
 CONF_SLAVE_IN_PIN = "slave_in_pin"
@@ -135,6 +139,9 @@ CONFIG_SCHEMA = cv.Schema({
     cv.Required(CONF_OUT_PIN): cv.int_,
     cv.Required(CONF_SLAVE_IN_PIN): cv.int_,
     cv.Required(CONF_SLAVE_OUT_PIN): cv.int_,
+    # Physical layer: "rmt" (ESP32 RMT peripheral, exact timing, ESP-IDF or Arduino) or
+    # "bitbang" (original library, Arduino only). Default: rmt where the chip has RMT.
+    cv.Optional(CONF_DRIVER): cv.one_of(DRIVER_RMT, DRIVER_BITBANG, lower=True),
     cv.Optional(CONF_UPDATE_INTERVAL, default="30s"): cv.positive_time_period_milliseconds,
     cv.Optional(CONF_EXTERNAL_TEMPERATURE): sensor.sensor_schema(
         unit_of_measurement=UNIT_CELSIUS,
@@ -313,9 +320,43 @@ CONFIG_SCHEMA = cv.Schema({
 }).extend(cv.COMPONENT_SCHEMA)
 
 
+def _rmt_available():
+    if not CORE.is_esp32:
+        return False
+    from esphome.components import esp32, esp32_rmt
+
+    return esp32.get_esp32_variant() not in esp32_rmt.VARIANTS_NO_RMT
+
+
+def _validate_driver(config):
+    config = dict(config)
+    driver = config.get(CONF_DRIVER)
+    if driver is None:
+        driver = DRIVER_RMT if _rmt_available() else DRIVER_BITBANG
+    if driver == DRIVER_RMT and not _rmt_available():
+        raise cv.Invalid("driver: rmt needs an ESP32 with an RMT peripheral", path=[CONF_DRIVER])
+    if driver == DRIVER_BITBANG and not CORE.using_arduino:
+        raise cv.Invalid(
+            "driver: bitbang needs the Arduino framework; use driver: rmt with ESP-IDF",
+            path=[CONF_DRIVER],
+        )
+    config[CONF_DRIVER] = driver
+    return config
+
+
+CONFIG_SCHEMA = cv.All(CONFIG_SCHEMA, _validate_driver)
+
+
 
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID], config[CONF_UPDATE_INTERVAL])
+
+    if config[CONF_DRIVER] == DRIVER_RMT:
+        from esphome.components import esp32
+
+        # Re-enable ESP-IDF's RMT driver (excluded by default to save compile time)
+        esp32.include_builtin_idf_component("esp_driver_rmt")
+        cg.add_define("OPENTHERM_USE_RMT")
     await cg.register_component(var, config)
 
     # Add pins to component

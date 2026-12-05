@@ -16,7 +16,9 @@ This is an ESPHome external component with the standard structure:
   - `opentherm_component.{h,cpp}` - Core C++ gateway implementation
   - `opentherm_climate.{h,cpp}` - Climate entity implementation for HA
   - `ch_limit.h` - Pure frame helpers for the CH setpoint limit and manual mode (clamp, manual TSet, force CH enable, status echo restore), unit-tested in `tests/ch_limit_unit/`
-  - `opentherm_lib.{h,cpp}` - Vendored OpenTherm Library 1.1.4 (MIT). Only change: on ESP32 frame transmission runs inside `portENTER_CRITICAL` (see Component Dependencies). `opentherm_component.h` includes `OpenTherm.h` instead when one is on the include path (the host test stub), and `opentherm_lib.cpp` compiles to nothing then
+  - `opentherm_lib.{h,cpp}` - Vendored OpenTherm Library 1.1.4 (MIT). Changes: Arduino only without `OPENTHERM_USE_RMT`; its bit-banged physical layer (`begin`, `isReady`, `sendRequest`, `sendResponse`, `process`, `end`, ...) is compiled only without `OPENTHERM_USE_RMT`, and on ESP32 its frame transmission runs inside `portENTER_CRITICAL` (see Component Dependencies). Protocol helpers (`buildRequest`, `parity`, `getFloat`, ...) are shared. `opentherm_component.h` includes `OpenTherm.h` instead when one is on the include path (the host test stub), and `opentherm_lib.cpp`/`opentherm_rmt.cpp` compile to nothing then
+  - `opentherm_rmt.cpp` - Physical layer on the ESP32 RMT peripheral (`driver: rmt`, define `OPENTHERM_USE_RMT`): same `OpenTherm` public API, one RMT TX + one RX channel per instance (2 + 2 for the gateway). TX output inverted (RMT level 1 = active = pin LOW, idle HIGH also before the first frame). Master `sendRequest()`: transmit, then arm RX (own frame never captured), wait up to 1 s polling `esphome::delay(1)`, abort the receive on timeout. Slave: RX always armed; the receive-done ISR only sets a flag; `process()` (from `loop()`) decodes, calls `processRequest`, then re-arms. `isReady()` is false only while a received frame is unprocessed
+  - `opentherm_manchester.h` - Pure Manchester encode/decode (34 bits, 500 µs half-bits, '1' = active-idle). The decoder takes the active level from the first captured run (polarity independent), merges equal runs, accepts runs of 250-1250 µs, treats the last idle run (or its absence) as the stop bit's second half, and rejects anything else (`DecodeResult`). Unit-tested in `tests/manchester_unit/`
   - `sensor.py`, `binary_sensor.py`, `climate.py` - **Separate platform integrations** (alternative configuration style, not used in main examples)
 
 **Important**: This component supports two configuration patterns:
@@ -39,7 +41,8 @@ Key implementation details:
 - Component polls every 30 seconds (PollingComponent base)
 - **Smart caching**: Values intercepted from thermostat↔boiler communication are cached with 1-minute timeout
 - Only stale cached values trigger actual requests to the boiler, minimizing bus overhead. These reads are queued and sent one at a time from `loop()` right after a relayed thermostat frame, so they never block thermostat traffic
-- Interrupt-driven communication via `IRAM_ATTR` handlers
+- Physical layer selectable with `driver:` (validated in `_validate_driver()` in `__init__.py`): `rmt` (default where the ESP32 variant has RMT; adds `OPENTHERM_USE_RMT` and re-enables the excluded `esp_driver_rmt` IDF component) or `bitbang` (interrupt-driven via `IRAM_ATTR` handlers; Arduino framework only, rejected with ESP-IDF). If RMT channels can't be created, `setup()` calls `mark_failed()`
+- The component uses ESPHome's `millis()`/`delay()` (`esphome/core/hal.h`), so it builds without Arduino
 - Immediate verification after temperature setpoint changes
 
 ### Climate Entity Pattern
@@ -105,14 +108,15 @@ The GitHub Actions workflow (`.github/workflows/build.yml`) automatically builds
 3. Runs host tests (`tests/host`, g++), then validates the component compiles successfully
 4. Compiles `tests/minimal_hub/minimal_hub_test.yaml` (hub-only config with no top-level platform sections, regression test for issue #17)
 5. Compiles `tests/tsp/tsp_test.yaml` (`frame_validation`, `rejected_frames`, `tsp` with sensor/number)
-6. Runs the `ch_limit.h` unit test and compiles `tests/ch_setpoint_limit/ch_setpoint_limit_test.yaml` (ESP32-S3: `ch_setpoint_limit`, `manual_setpoint`, `missed_responses`)
+6. Runs the `ch_limit.h` unit test and compiles `tests/ch_setpoint_limit/ch_setpoint_limit_test.yaml` (ESP32-S3 Arduino, default `driver: rmt`: `ch_setpoint_limit`, `manual_setpoint`, `missed_responses`)
+7. Runs the Manchester unit test (`tests/manchester_unit`) and compiles `tests/esp32c6_rmt/esp32c6_rmt_test.yaml` (ESP32-C6, ESP-IDF, `driver: rmt`)
 
 The release workflow (`.github/workflows/release.yml`) runs on `v*` tag push: it reuses the build workflow (`workflow_call`) and, only if that passes, creates the GitHub release with auto-generated notes. It sets `permissions: contents: write` because the repo's default `GITHUB_TOKEN` is read-only. To release, push a tag (`git tag v2.4.0 && git push origin v2.4.0`) and edit the release text afterwards if needed; do not create the release manually first.
 
 ## Component Dependencies
 
-- ESPHome 2022.5.0 or newer
-- OpenTherm Library 1.1.4, vendored as `components/opentherm/opentherm_lib.{h,cpp}` (no `cg.add_library()`). Only change: on ESP32 the bit-banged transmission of a frame (~34 ms) runs inside `portENTER_CRITICAL`, because Arduino's `noInterrupts()`/`interrupts()` don't nest on ESP32 (the library calls `interrupts()` itself) and WiFi/flash interrupts would otherwise stretch the 500 µs half-bits
+- ESPHome 2022.5.0 or newer; `driver: rmt` needs ESP-IDF 5 (ESPHome 2025+). Frameworks: ESP-IDF (ESP32, `driver: rmt`) or Arduino (ESP8266 `bitbang`, ESP32 either driver)
+- OpenTherm Library 1.1.4, vendored as `components/opentherm/opentherm_lib.{h,cpp}` (no `cg.add_library()`). With `driver: bitbang` on ESP32 the bit-banged transmission of a frame (~34 ms) runs inside `portENTER_CRITICAL`, because Arduino's `noInterrupts()`/`interrupts()` don't nest on ESP32 (the library calls `interrupts()` itself) and WiFi/flash interrupts would otherwise stretch the 500 µs half-bits
 - Required ESPHome platforms: binary_sensor, sensor, climate, button, number, switch (auto-loaded via `AUTO_LOAD` in `__init__.py`; no empty top-level sections needed)
 
 ## OpenTherm Protocol Documentation
@@ -139,6 +143,8 @@ Default pins match NodeMCU/ESP8266 layout:
 - out_pin: 5 (D1)
 - slave_in_pin: 12 (D6)
 - slave_out_pin: 13 (D7)
+
+ESP32-C6 (`example_weheat_flint_c6.yaml`, ESP-IDF, `driver: rmt`): avoid strapping pins 4, 5, 8, 9, 15, USB 12/13, UART0 16/17. The C6 has exactly 2 RMT TX + 2 RX channels, all used by the gateway.
 
 ### Important Behavioral Notes
 - The original thermostat (Master Controller) remains in control
@@ -341,7 +347,7 @@ unsigned long response = ot_->sendRequest(request);
 - Extract status bits: `ot_->isFlameOn(response)`, `ot_->isCentralHeatingActive(response)`, etc.
 
 ### Interrupt Safety
-All interrupt handlers must be marked `IRAM_ATTR` and access only static members or members via the static `instance_` pointer. The handlers (`handleInterrupt()`, `slaveHandleInterrupt()`) follow this pattern. `processRequest()` is not an interrupt handler: the library calls it from `slave_ot_->process()`, i.e. from `loop()`.
+With `driver: bitbang`, all interrupt handlers must be marked `IRAM_ATTR` and access only static members or members via the static `instance_` pointer. With `driver: rmt` the only ISR is the RMT receive-done callback, which just stores the symbol count and sets `rxDone`. The handlers (`handleInterrupt()`, `slaveHandleInterrupt()`) follow this pattern. `processRequest()` is not an interrupt handler: the library calls it from `slave_ot_->process()`, i.e. from `loop()`.
 
 ### Component Lifecycle
 1. **setup()** - Initialize OpenTherm instances, register climate callbacks
