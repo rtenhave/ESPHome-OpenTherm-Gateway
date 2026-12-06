@@ -25,6 +25,10 @@ namespace opentherm_phy
   // Longest valid run plus margin: a quiet line for longer than this ends a frame.
   constexpr uint32_t FRAME_END_IDLE_US = 1600;
 
+  // A frame has 35 to 68 level runs, i.e. at least 18 RMT symbols (two runs each). A capture
+  // with fewer symbols can't be a frame: it is noise (a spike or a floating input).
+  constexpr size_t MIN_FRAME_SYMBOLS = 16;
+
   enum class DecodeResult
   {
     OK,

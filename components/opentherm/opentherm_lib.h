@@ -245,13 +245,16 @@ private:
 	volatile bool rxDone = false;
 	volatile size_t rxCount = 0;
 	uint32_t rxFilterNs = 0;
+	uint32_t noiseCount = 0;          // short captures since the last noise report
+	uint32_t noiseReportMs = 0;
 	alignas(4) uint32_t rxSymbols[RMT_RX_SYMBOLS]; // rmt_symbol_word_t
 
 	bool rmtSetup();
 	bool rmtArm();
 	void rmtAbortReceive();
 	bool rmtTransmit(unsigned long frame);
-	unsigned long rmtTakeFrame(bool &decoded);
+	unsigned long rmtTakeFrame(bool &decoded, bool &noise);
+	void rmtReportNoise();
 #endif
 };
 

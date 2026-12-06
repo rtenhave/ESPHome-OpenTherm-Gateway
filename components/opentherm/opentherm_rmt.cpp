@@ -19,6 +19,7 @@
 
 #ifdef OPENTHERM_USE_RMT
 
+#include <cstdio>
 #include <cstring>
 #include <driver/rmt_encoder.h>
 #include <driver/rmt_rx.h>
@@ -184,12 +185,22 @@ bool OpenTherm::rmtTransmit(unsigned long frame)
   return true;
 }
 
-unsigned long OpenTherm::rmtTakeFrame(bool &decoded)
+unsigned long OpenTherm::rmtTakeFrame(bool &decoded, bool &noise)
 {
   const auto *sym = reinterpret_cast<const rmt_symbol_word_t *>(rxSymbols);
   size_t count = rxCount;
   if (count > RMT_RX_SYMBOLS)
     count = RMT_RX_SYMBOLS;
+  rxDone = false;
+  rxArmed = false;
+  decoded = false;
+
+  noise = count < opentherm_phy::MIN_FRAME_SYMBOLS;
+  if (noise)
+  {
+    noiseCount++;
+    return 0;
+  }
 
   bool levels[RMT_RX_SYMBOLS * 2];
   uint32_t durations[RMT_RX_SYMBOLS * 2];
@@ -201,16 +212,35 @@ unsigned long OpenTherm::rmtTakeFrame(bool &decoded)
     levels[n] = sym[i].level1;
     durations[n++] = sym[i].duration1;
   }
-  rxDone = false;
-  rxArmed = false;
 
   uint32_t frame = 0;
   opentherm_phy::DecodeResult r = opentherm_phy::decode_runs(levels, durations, n, frame);
   decoded = (r == opentherm_phy::DecodeResult::OK);
   if (!decoded)
-    ESP_LOGD(TAG, "Undecodable frame on GPIO%d (%s, %u symbols)", inPin, opentherm_phy::decode_result_to_string(r),
-             static_cast<unsigned>(count));
+  {
+    // Show what was measured: +us = active level, -us = idle level, up to the end marker
+    char buf[420];
+    size_t len = 0;
+    for (size_t i = 0; i < n && durations[i] != 0 && len < sizeof(buf) - 8; i++)
+      len += snprintf(buf + len, sizeof(buf) - len, " %c%u", levels[i] == levels[0] ? '+' : '-',
+                      static_cast<unsigned>(durations[i]));
+    buf[len] = 0;
+    ESP_LOGD(TAG, "Undecodable frame on GPIO%d (%s, %u symbols):%s", inPin, opentherm_phy::decode_result_to_string(r),
+             static_cast<unsigned>(count), buf);
+  }
   return decoded ? frame : 0;
+}
+
+void OpenTherm::rmtReportNoise()
+{
+  const uint32_t now = esphome::millis();
+  if (now - noiseReportMs < 10000)
+    return;
+  if (noiseCount > 0)
+    ESP_LOGW(TAG, "Noise on GPIO%d: %u short pulses in the last %u s (floating input or interference?)", inPin,
+             static_cast<unsigned>(noiseCount), static_cast<unsigned>((now - noiseReportMs) / 1000));
+  noiseCount = 0;
+  noiseReportMs = now;
 }
 
 // ---- Public API, same behaviour as the bit-banged library ----
@@ -269,18 +299,30 @@ unsigned long OpenTherm::sendRequest(unsigned long request)
   }
 
   const uint32_t start = esphome::millis();
-  while (!rxDone && esphome::millis() - start < RESPONSE_TIMEOUT_MS)
-    esphome::delay(1);
-
-  if (!rxDone)
+  bool decoded = false;
+  unsigned long frame = 0;
+  for (;;)
   {
-    rmtAbortReceive();
-    responseStatus = OpenThermResponseStatus::TIMEOUT;
-    return 0;
+    while (!rxDone && esphome::millis() - start < RESPONSE_TIMEOUT_MS)
+      esphome::delay(1);
+    if (!rxDone)
+    {
+      rmtAbortReceive();
+      rmtReportNoise();
+      responseStatus = OpenThermResponseStatus::TIMEOUT;
+      return 0;
+    }
+    bool noise;
+    frame = rmtTakeFrame(decoded, noise);
+    if (!noise)
+      break;
+    if (!rmtArm()) // a spike is not the answer: keep listening until the timeout
+    {
+      responseStatus = OpenThermResponseStatus::TIMEOUT;
+      return 0;
+    }
   }
-
-  bool decoded;
-  unsigned long frame = rmtTakeFrame(decoded);
+  rmtReportNoise();
   response = frame;
   responseStatus = (decoded && isValidResponse(frame)) ? OpenThermResponseStatus::SUCCESS : OpenThermResponseStatus::INVALID;
   return frame;
@@ -311,16 +353,20 @@ void OpenTherm::process()
 
   if (rxDone)
   {
-    bool decoded;
-    unsigned long frame = rmtTakeFrame(decoded);
-    response = frame;
-    responseStatus = (decoded && isValidRequest(frame)) ? OpenThermResponseStatus::SUCCESS : OpenThermResponseStatus::INVALID;
-    if (processResponseCallback != NULL)
-      processResponseCallback(response, responseStatus); // may call sendResponse()
+    bool decoded, noise;
+    unsigned long frame = rmtTakeFrame(decoded, noise);
+    if (!noise) // a spike is not a thermostat frame: only counted for the noise report
+    {
+      response = frame;
+      responseStatus = (decoded && isValidRequest(frame)) ? OpenThermResponseStatus::SUCCESS : OpenThermResponseStatus::INVALID;
+      if (processResponseCallback != NULL)
+        processResponseCallback(response, responseStatus); // may call sendResponse()
+    }
   }
 
   if (!rxArmed)
     rmtArm();
+  rmtReportNoise();
 }
 
 void OpenTherm::end()
