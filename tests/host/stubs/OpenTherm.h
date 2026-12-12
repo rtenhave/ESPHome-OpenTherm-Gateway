@@ -61,6 +61,8 @@ struct FakeBus
   std::vector<unsigned long> to_thermostat;
   std::map<uint8_t, uint8_t> tsp;
   std::function<unsigned long(unsigned long)> boiler;
+  // Status reported when the boiler returns 0: TIMEOUT (no answer) or INVALID (answer not readable)
+  OpenThermResponseStatus zero_status = TIMEOUT;
 
   void clear()
   {
@@ -87,7 +89,16 @@ public:
     return true;
   }
 
+  OpenThermResponseStatus getLastResponseStatus() { return last_status_; }
+
   unsigned long sendRequest(unsigned long request)
+  {
+    unsigned long r = sendRequestRaw(request);
+    last_status_ = r == 0 ? bus.zero_status : SUCCESS;
+    return r;
+  }
+
+  unsigned long sendRequestRaw(unsigned long request)
   {
     bus.to_boiler.push_back(request);
     if (bus.boiler)
@@ -148,4 +159,5 @@ public:
 
 private:
   bool is_slave_;
+  OpenThermResponseStatus last_status_ = SUCCESS;
 };

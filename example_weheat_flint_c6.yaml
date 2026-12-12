@@ -105,8 +105,12 @@ opentherm:
     force_ch_enable: true        # gateway vraagt zelf verwarming aan
 #    timeout: 12h                # optioneel: daarna automatisch uit
 
+  resend_after_silence: true    # na een stilte van de Flint direct TSet/kamerwaarden opnieuw sturen
+
   missed_responses:
     name: "Flint geen antwoord"
+  silent_responses:
+    name: "Flint stil"
   rejected_frames:
     name: "OpenTherm geweigerde frames"
   dropped_frames:

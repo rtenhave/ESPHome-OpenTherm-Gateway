@@ -455,6 +455,129 @@ static void silent_boiler_counts_missed_not_rejected()
   CHECK(missed.state == 1);
 }
 
+// ---- Appliance silence: counters and resend ----
+
+struct SilenceGateway : Gateway
+{
+  sensor::Sensor missed, silent;
+  bool boiler_quiet = false;
+
+  explicit SilenceGateway(bool resend)
+  {
+    component.set_missed_responses_sensor(&missed);
+    component.set_silent_responses_sensor(&silent);
+    component.set_resend_after_silence(resend);
+    start();
+    bus.boiler = [this](unsigned long request) -> unsigned long {
+      if (boiler_quiet)
+        return 0;
+      uint8_t type = (request >> 28) & 0x7;
+      OpenThermMessageType ack = type == WRITE_DATA ? WRITE_ACK : READ_ACK;
+      return frame(ack, (request >> 16) & 0xFF, request & 0xFFFF);
+    };
+  }
+
+  // Runs loop() once; returns what the gateway sent to the boiler on its own
+  std::vector<unsigned long> loopOnce()
+  {
+    bus.clear();
+    component.loop();
+    return bus.to_boiler;
+  }
+};
+
+static void silence_and_unreadable_answers_are_counted_apart()
+{
+  SilenceGateway gw(false);
+  gw.boiler_quiet = true;
+  gw.relay(frame(READ_DATA, 25, 0));
+  bus.zero_status = INVALID; // an answer arrived but could not be read
+  gw.relay(frame(READ_DATA, 25, 0));
+  gw.component.update();
+  CHECK(gw.missed.state == 2);
+  CHECK(gw.silent.state == 1);
+  CHECK(bus.to_thermostat.empty());
+}
+
+static void resend_after_silence_sends_last_setpoints_once_answering_again()
+{
+  SilenceGateway gw(true);
+  const unsigned long tset = frame(WRITE_DATA, 1, 0x0A00), trset = frame(WRITE_DATA, 16, 0x1400),
+                      tr = frame(WRITE_DATA, 24, 0x1499);
+  CHECK(gw.forwards(tset));
+  CHECK(gw.forwards(trset));
+  CHECK(gw.forwards(tr));
+
+  gw.boiler_quiet = true;
+  gw.relay(frame(READ_DATA, 25, 0));
+  CHECK(gw.loopOnce().empty()); // nothing to resend while silent
+
+  gw.boiler_quiet = false;
+  gw.relay(frame(READ_DATA, 25, 0)); // answering again
+  CHECK(gw.loopOnce() == std::vector<unsigned long>{tset});
+  CHECK(gw.loopOnce() == std::vector<unsigned long>{trset});
+  CHECK(gw.loopOnce() == std::vector<unsigned long>{tr});
+  CHECK(gw.loopOnce().empty());
+}
+
+static void resend_skips_values_the_thermostat_already_refreshed()
+{
+  SilenceGateway gw(true);
+  const unsigned long trset = frame(WRITE_DATA, 16, 0x1400), tr = frame(WRITE_DATA, 24, 0x1499);
+  gw.relay(trset);
+  gw.relay(tr);
+  gw.boiler_quiet = true;
+  gw.relay(frame(READ_DATA, 0, 0x0200));
+  gw.boiler_quiet = false;
+  gw.relay(frame(READ_DATA, 0, 0x0200));
+  const unsigned long tr_new = frame(WRITE_DATA, 24, 0x14A0);
+  CHECK(gw.forwards(tr_new)); // thermostat writes Tr itself before the resend
+  CHECK(gw.loopOnce() == std::vector<unsigned long>{trset});
+  CHECK(gw.loopOnce().empty());
+}
+
+static void resend_is_off_by_default()
+{
+  SilenceGateway gw(false);
+  gw.relay(frame(WRITE_DATA, 16, 0x1400));
+  gw.boiler_quiet = true;
+  gw.relay(frame(READ_DATA, 25, 0));
+  gw.boiler_quiet = false;
+  gw.relay(frame(READ_DATA, 25, 0));
+  CHECK(gw.loopOnce().empty());
+}
+
+static void resend_uses_the_frame_actually_sent()
+{
+  SilenceGateway gw(true);
+  switch_::Switch manual_switch;
+  TestNumber manual_setpoint{27.0f};
+  gw.component.set_manual_switch(&manual_switch);
+  gw.component.set_manual_number(&manual_setpoint);
+  manual_switch.turn_on();
+  CHECK(gw.relay(frame(WRITE_DATA, 1, 0x0A00)) == std::vector<unsigned long>{frame(WRITE_DATA, 1, 0x1B00)});
+  gw.boiler_quiet = true;
+  gw.relay(frame(READ_DATA, 25, 0));
+  gw.boiler_quiet = false;
+  gw.relay(frame(READ_DATA, 25, 0));
+  CHECK(gw.loopOnce() == std::vector<unsigned long>{frame(WRITE_DATA, 1, 0x1B00)});
+}
+
+static void resend_gives_up_after_repeated_failures()
+{
+  SilenceGateway gw(true);
+  gw.relay(frame(WRITE_DATA, 16, 0x1400));
+  gw.boiler_quiet = true;
+  gw.relay(frame(READ_DATA, 25, 0));
+  gw.boiler_quiet = false;
+  gw.relay(frame(READ_DATA, 25, 0));
+  bus.boiler = [](unsigned long) { return 0ul; }; // resends get no answer
+  bus.zero_status = INVALID;
+  for (int i = 0; i < 6; i++)
+    CHECK(gw.loopOnce().size() == 1);
+  CHECK(gw.loopOnce().empty());
+}
+
 int main()
 {
   normal_traffic_is_never_rejected();
@@ -487,6 +610,12 @@ int main()
   manual_off_leaves_thermostat_in_control();
   manual_wins_over_block_ch_when_off();
   silent_boiler_counts_missed_not_rejected();
+  silence_and_unreadable_answers_are_counted_apart();
+  resend_after_silence_sends_last_setpoints_once_answering_again();
+  resend_skips_values_the_thermostat_already_refreshed();
+  resend_is_off_by_default();
+  resend_uses_the_frame_actually_sent();
+  resend_gives_up_after_repeated_failures();
 
   std::printf(failures ? "%d check(s) failed\n" : "all host tests passed\n", failures);
   return failures ? 1 : 0;

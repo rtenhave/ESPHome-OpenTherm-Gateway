@@ -72,6 +72,8 @@ CONF_SLAVE_OT_VERSION = "slave_ot_version"
 CONF_DROPPED_FRAMES = "dropped_frames"
 CONF_REJECTED_FRAMES = "rejected_frames"
 CONF_MISSED_RESPONSES = "missed_responses"
+CONF_SILENT_RESPONSES = "silent_responses"
+CONF_RESEND_AFTER_SILENCE = "resend_after_silence"
 # CH (flow temperature) setpoint limit
 CONF_CH_SETPOINT_LIMIT = "ch_setpoint_limit"
 CONF_MAX_TEMPERATURE = "max_temperature"
@@ -246,6 +248,16 @@ CONFIG_SCHEMA = cv.Schema({
         entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
         icon="mdi:message-alert-outline",
     ),
+    # Requests the appliance did not answer at all (subset of missed_responses)
+    cv.Optional(CONF_SILENT_RESPONSES): sensor.sensor_schema(
+        accuracy_decimals=0,
+        state_class=STATE_CLASS_TOTAL_INCREASING,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        icon="mdi:message-off-outline",
+    ),
+    # After a silence, resend the last sent TSet, room setpoint and room temperature as soon as the
+    # appliance answers again (some appliances drop these values when they lose communication)
+    cv.Optional(CONF_RESEND_AFTER_SILENCE, default=False): cv.boolean,
     cv.Optional(CONF_CH_SETPOINT_LIMIT): cv.All(
         cv.Schema({
             # Fixed limit; also the fallback while number_id has no state yet
@@ -445,6 +457,10 @@ async def to_code(config):
     if CONF_MISSED_RESPONSES in config:
         sens = await sensor.new_sensor(config[CONF_MISSED_RESPONSES])
         cg.add(var.set_missed_responses_sensor(sens))
+    if CONF_SILENT_RESPONSES in config:
+        sens = await sensor.new_sensor(config[CONF_SILENT_RESPONSES])
+        cg.add(var.set_silent_responses_sensor(sens))
+    cg.add(var.set_resend_after_silence(config[CONF_RESEND_AFTER_SILENCE]))
 
     # CH setpoint limit
     if CONF_CH_SETPOINT_LIMIT in config:

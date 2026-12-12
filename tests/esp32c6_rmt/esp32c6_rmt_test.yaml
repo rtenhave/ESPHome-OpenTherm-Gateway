@@ -48,8 +48,11 @@ opentherm:
   manual_setpoint:
     switch_id: manual_flow
     number_id: manual_flow_setpoint
+  resend_after_silence: true
   missed_responses:
     name: "Missed responses"
+  silent_responses:
+    name: "Silent responses"
   rejected_frames:
     name: "Rejected frames"
   room_temperature:

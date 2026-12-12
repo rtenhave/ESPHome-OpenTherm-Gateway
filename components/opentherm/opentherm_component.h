@@ -77,6 +77,8 @@ namespace esphome
       void set_rejected_frames_sensor(sensor::Sensor *sensor) { rejected_frames_sensor_ = sensor; }
       void set_block_ch_when_off(bool block) { block_ch_when_off_ = block; }
       void set_missed_responses_sensor(sensor::Sensor *sensor) { missed_responses_sensor_ = sensor; }
+      void set_silent_responses_sensor(sensor::Sensor *sensor) { silent_responses_sensor_ = sensor; }
+      void set_resend_after_silence(bool enabled) { resend_after_silence_ = enabled; }
 
       // CH (flow temperature) setpoint limit
       void set_ch_limit_default(float limit) { ch_limit_default_ = limit; }
@@ -242,6 +244,52 @@ namespace esphome
       uint32_t rejected_frames_{0};
       // Appliance did not answer a relayed or own request at all (response 0)
       uint32_t missed_responses_{0};
+
+      // ---- Appliance silence: flight recorder and recovery ----
+      // Silence = the appliance did not answer at all (TIMEOUT), unlike an answer that arrived but
+      // could not be read. Some appliances (Weheat Flint) drop their room values after a silence.
+      enum ExchangeKind : uint8_t
+      {
+        EXCHANGE_OK,       // relayed, valid answer
+        EXCHANGE_SILENT,   // relayed, no answer at all
+        EXCHANGE_UNREAD,   // relayed, answer not decodable / partial
+        EXCHANGE_REJECTED, // relayed, answer failed validation
+        EXCHANGE_OWN,      // gateway's own read or resend
+        EXCHANGE_OWN_FAIL, // gateway's own request without valid answer
+      };
+      struct Exchange
+      {
+        uint32_t ms;
+        uint32_t thermostat; // frame from the thermostat (0 for the gateway's own requests)
+        uint32_t sent;       // frame sent to the appliance
+        uint32_t response;   // its answer (0 = none)
+        uint8_t kind;
+      };
+      static constexpr size_t EXCHANGE_LOG_SIZE = 20;
+      Exchange exchange_log_[EXCHANGE_LOG_SIZE]{};
+      size_t exchange_log_next_{0};
+      size_t exchange_log_count_{0};
+      void recordExchange(uint32_t thermostat, uint32_t sent, uint32_t response, ExchangeKind kind);
+      void dumpExchangeLog();
+
+      sensor::Sensor *silent_responses_sensor_{nullptr};
+      uint32_t silent_responses_{0};
+      bool appliance_silent_{false};      // last request got no answer at all
+      uint32_t silence_start_ms_{0};
+      uint32_t silence_count_{0};         // silent requests in the current silence
+      // Classifies an answer to a request and tracks silences; returns true when the answer is valid
+      bool noteApplianceAnswer(bool answered, bool silent);
+
+      // Resend TSet (1), room setpoint (16) and room temperature (24) as last sent, once the appliance
+      // answers again after a silence, instead of waiting for the thermostat's next write
+      bool resend_after_silence_{false};
+      static constexpr size_t RESEND_IDS = 3;
+      uint32_t last_sent_write_[RESEND_IDS]{}; // 0 = not seen yet
+      uint8_t resend_mask_{0};
+      uint8_t resend_attempts_{0};
+      static int resendIndex(uint8_t data_id);
+      bool sendPendingResend(); // true when it sent something this loop
+      bool ownRequestWindowOpen();
 
       // CH setpoint limit
       float ch_limit_default_{NAN};

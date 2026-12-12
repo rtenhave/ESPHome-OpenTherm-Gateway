@@ -245,7 +245,7 @@ private:
 	volatile bool rxDone = false;
 	volatile size_t rxCount = 0;
 	uint32_t rxFilterNs = 0;
-	uint32_t noiseCount = 0;          // short captures since the last noise report
+	volatile uint32_t noiseCount = 0; // short captures since the last noise report (also counted in the ISR)
 	uint32_t noiseReportMs = 0;
 	alignas(4) uint32_t rxSymbols[RMT_RX_SYMBOLS]; // rmt_symbol_word_t
 

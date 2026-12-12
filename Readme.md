@@ -77,7 +77,10 @@ opentherm:
   rejected_frames:
     name: "Rejected Frames"  # Parity-valid frames failing frame_validation
   missed_responses:
-    name: "Missed Responses"  # Boiler did not answer at all
+    name: "Missed Responses"  # Boiler gave no usable answer
+  silent_responses:
+    name: "Silent Responses"  # Boiler did not answer at all (subset of missed)
+  resend_after_silence: true  # After a silence, resend TSet / room setpoint / room temperature
   heating_target_temperature:
     name: "Heating Target"  # What boiler actually uses
   room_temperature:
@@ -315,7 +318,8 @@ opentherm:
 
 - A changed WRITE to a persistent boiler parameter (Data-ID 11, 13, 14, 56, 57 or >=128) reaches the boiler only after `write_confirmations` identical frames within 30 s (per TSP index for Data-ID 11). The first frame gets no answer; the thermostat retries. TSet (1) is rewritten every cycle and commands (4) are one-shot, so they are not held.
 - Rejected frames are not forwarded or answered, logged at WARN and counted in `rejected_frames`.
-- A request the boiler does not answer at all is counted in `missed_responses` (relayed and the gateway's own reads). Many misses point to timing or wiring on the boiler side; see Troubleshooting.
+- A request without a usable boiler answer is counted in `missed_responses` (relayed and the gateway's own requests). If the boiler did not answer at all, it also counts in `silent_responses`, and the first silence logs the last 20 exchanges at WARN (flight recorder), so DEBUG logging is enough to see what came before it. Many misses point to timing or wiring on the boiler side; see Troubleshooting.
+- Some appliances (e.g. Weheat Flint) drop the room setpoint and room temperature after a silence until the thermostat writes them again, which can take a minute or more. `resend_after_silence: true` (default off) makes the gateway resend the last sent TSet (1), room setpoint (16) and room temperature (24) as soon as the boiler answers again, one per thermostat cycle, skipping any the thermostat already rewrote; it gives up after 6 failed attempts.
 
 ### Transparent Slave Parameters (TSP)
 

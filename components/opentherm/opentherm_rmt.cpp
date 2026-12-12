@@ -49,6 +49,20 @@ namespace
 
 void IRAM_ATTR OpenTherm::rmtReceiveDone(size_t numSymbols)
 {
+  // A capture too short for a frame is a spike. Listen again right here, in the interrupt: waiting
+  // for loop() would miss the start of a frame that follows the spike within milliseconds.
+  if (numSymbols < opentherm_phy::MIN_FRAME_SYMBOLS)
+  {
+    rmt_receive_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.signal_range_min_ns = rxFilterNs;
+    cfg.signal_range_max_ns = opentherm_phy::FRAME_END_IDLE_US * 1000u;
+    if (rmt_receive(rmtRx, rxSymbols, sizeof(rxSymbols), &cfg) == ESP_OK) // allowed in ISR context
+    {
+      noiseCount = noiseCount + 1;
+      return;
+    }
+  }
   rxCount = numSymbols;
   rxDone = true;
 }

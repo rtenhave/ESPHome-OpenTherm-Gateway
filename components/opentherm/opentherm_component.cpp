@@ -169,7 +169,8 @@ namespace esphome
         has_new_intercepted_response_ = false;
       }
 
-      fetchPendingValue();
+      if (!sendPendingResend())
+        fetchPendingValue();
       checkManualTimeout();
     }
 
@@ -206,6 +207,8 @@ namespace esphome
         rejected_frames_sensor_->publish_state(rejected_frames_);
       if (missed_responses_sensor_ != nullptr)
         missed_responses_sensor_->publish_state(missed_responses_);
+      if (silent_responses_sensor_ != nullptr)
+        silent_responses_sensor_->publish_state(silent_responses_);
 
       for (auto &tsp : tsp_params_)
       {
@@ -642,6 +645,8 @@ namespace esphome
       // takes time and would delay the exchange on both sides.
       unsigned long response = instance_->ot_->sendRequest(request);
       bool relayed = instance_->isValidReply(request, response);
+      // No answer at all (as opposed to an answer that couldn't be read)
+      const bool silent = response == 0 && instance_->ot_->getLastResponseStatus() == OpenThermResponseStatus::TIMEOUT;
 
       unsigned long thermostat_response = response;
       if (relayed && instance_->ot_->isValidResponse(response))
@@ -667,12 +672,28 @@ namespace esphome
         if (response == 0)
         {
           instance_->missed_responses_++;
-          ESP_LOGW(TAG, "No answer from appliance to 0x%08lX, total missed: %u", request,
-                   static_cast<unsigned>(instance_->missed_responses_));
+          ESP_LOGW(TAG, "%s from appliance to 0x%08lX, total missed: %u", silent ? "No answer" : "No readable answer",
+                   request, static_cast<unsigned>(instance_->missed_responses_));
         }
         else
           instance_->rejectFrame(response, "boiler response does not match request");
       }
+
+      // Flight recorder, silence tracking and the last sent TSet / room setpoint / room temperature
+      instance_->recordExchange(thermostat_request, request, response,
+                                relayed ? EXCHANGE_OK
+                                        : (silent ? EXCHANGE_SILENT : (response == 0 ? EXCHANGE_UNREAD : EXCHANGE_REJECTED)));
+      if (msg_type == OpenThermMessageType::WRITE_DATA)
+      {
+        int idx = resendIndex(static_cast<uint8_t>(id));
+        if (idx >= 0)
+        {
+          instance_->last_sent_write_[idx] = request;
+          if (relayed)
+            instance_->resend_mask_ &= ~(1u << idx); // the thermostat refreshed it itself
+        }
+      }
+      instance_->noteApplianceAnswer(relayed && instance_->ot_->isValidResponse(response), silent);
       if (tset_changed)
       {
         ESP_LOGD(TAG, "%s thermostat write id %u: %.1f°C -> %.1f°C", manual_changed ? "Manual" : "Limited",
@@ -1044,15 +1065,128 @@ namespace esphome
       pending_fetches_.push_back({&cache, msg_id, data});
     }
 
+    bool OpenthermComponent::ownRequestWindowOpen()
+    {
+      if (!slave_ot_->isReady())
+        return false;
+      // The thermostat sends about one frame per second. Sending right after a relayed frame keeps our
+      // blocking request out of the way of the next one; with a silent thermostat, send anyway.
+      unsigned long since_relay = millis() - last_relay_ms_;
+      return since_relay <= FETCH_WINDOW_ || since_relay >= THERMOSTAT_SILENT_;
+    }
+
+    int OpenthermComponent::resendIndex(uint8_t data_id)
+    {
+      switch (data_id)
+      {
+      case 1: // TSet
+        return 0;
+      case 16: // TrSet
+        return 1;
+      case 24: // Tr
+        return 2;
+      default:
+        return -1;
+      }
+    }
+
+    void OpenthermComponent::recordExchange(uint32_t thermostat, uint32_t sent, uint32_t response, ExchangeKind kind)
+    {
+      Exchange &e = exchange_log_[exchange_log_next_];
+      e.ms = millis();
+      e.thermostat = thermostat;
+      e.sent = sent;
+      e.response = response;
+      e.kind = kind;
+      exchange_log_next_ = (exchange_log_next_ + 1) % EXCHANGE_LOG_SIZE;
+      if (exchange_log_count_ < EXCHANGE_LOG_SIZE)
+        exchange_log_count_++;
+    }
+
+    void OpenthermComponent::dumpExchangeLog()
+    {
+      static const char *const KIND[] = {"ok", "SILENT", "unreadable", "rejected", "own", "own-failed"};
+      const uint32_t now = millis();
+      size_t start = (exchange_log_next_ + EXCHANGE_LOG_SIZE - exchange_log_count_) % EXCHANGE_LOG_SIZE;
+      for (size_t i = 0; i < exchange_log_count_; i++)
+      {
+        const Exchange &e = exchange_log_[(start + i) % EXCHANGE_LOG_SIZE];
+        ESP_LOGW(TAG, "  %6.1fs  %-10s thermostat 0x%08X  sent 0x%08X  answer 0x%08X", -(now - e.ms) / 1000.0f,
+                 KIND[e.kind < 6 ? e.kind : 0], static_cast<unsigned>(e.thermostat), static_cast<unsigned>(e.sent),
+                 static_cast<unsigned>(e.response));
+      }
+    }
+
+    bool OpenthermComponent::noteApplianceAnswer(bool answered, bool silent)
+    {
+      if (silent)
+      {
+        silent_responses_++;
+        if (!appliance_silent_)
+        {
+          appliance_silent_ = true;
+          silence_start_ms_ = millis();
+          silence_count_ = 0;
+          ESP_LOGW(TAG, "Appliance silent: no answer at all (total silent: %u). Last %u exchanges:",
+                   static_cast<unsigned>(silent_responses_), static_cast<unsigned>(exchange_log_count_));
+          dumpExchangeLog();
+        }
+        silence_count_++;
+        return false;
+      }
+      if (answered && appliance_silent_)
+      {
+        appliance_silent_ = false;
+        ESP_LOGW(TAG, "Appliance answering again after %.1f s (%u requests without answer)",
+                 (millis() - silence_start_ms_) / 1000.0f, static_cast<unsigned>(silence_count_));
+        if (resend_after_silence_)
+        {
+          uint8_t mask = 0;
+          for (size_t i = 0; i < RESEND_IDS; i++)
+            if (last_sent_write_[i] != 0)
+              mask |= 1u << i;
+          resend_mask_ = mask;
+          resend_attempts_ = 0;
+        }
+      }
+      return answered;
+    }
+
+    bool OpenthermComponent::sendPendingResend()
+    {
+      if (resend_mask_ == 0 || !ownRequestWindowOpen())
+        return false;
+
+      size_t idx = 0;
+      while (!(resend_mask_ & (1u << idx)))
+        idx++;
+      const unsigned long request = last_sent_write_[idx];
+
+      unsigned long response = ot_->sendRequest(request);
+      const bool ok = isValidReply(request, response) && ot_->isValidResponse(response);
+      const bool silent = response == 0 && ot_->getLastResponseStatus() == OpenThermResponseStatus::TIMEOUT;
+      recordExchange(0, request, response, ok ? EXCHANGE_OWN : EXCHANGE_OWN_FAIL);
+      noteApplianceAnswer(ok, silent);
+
+      if (ok)
+      {
+        resend_mask_ &= ~(1u << idx);
+        ESP_LOGI(TAG, "Resent data-id %u after silence: 0x%08lX", static_cast<unsigned>((request >> 16) & 0xFF), request);
+      }
+      else if (++resend_attempts_ >= 6)
+      {
+        ESP_LOGW(TAG, "Giving up resending after silence (no valid answer)");
+        resend_mask_ = 0;
+      }
+
+      // Forward a thermostat frame that arrived while we were blocked
+      slave_ot_->process();
+      return true;
+    }
+
     void OpenthermComponent::fetchPendingValue()
     {
-      if (pending_fetches_.empty() || !slave_ot_->isReady())
-        return;
-
-      // The thermostat sends about one frame per second. Reading right after a relayed frame keeps our
-      // blocking request out of the way of the next one; with a silent thermostat, read anyway.
-      unsigned long since_relay = millis() - last_relay_ms_;
-      if (since_relay > FETCH_WINDOW_ && since_relay < THERMOSTAT_SILENT_)
+      if (pending_fetches_.empty() || !ownRequestWindowOpen())
         return;
 
       // Drop entries an intercepted thermostat exchange already refreshed since they were queued
@@ -1074,8 +1208,12 @@ namespace esphome
       fetch.cache->last_update = millis(); // Also on failure, to rate limit retries
       if (response == 0)
         missed_responses_++;
+      const bool fetched = isValidReply(request, response) && ot_->isValidResponse(response);
+      const bool silent = response == 0 && ot_->getLastResponseStatus() == OpenThermResponseStatus::TIMEOUT;
+      recordExchange(0, request, response, fetched ? EXCHANGE_OWN : EXCHANGE_OWN_FAIL);
+      noteApplianceAnswer(fetched, silent);
 
-      if (isValidReply(request, response) && ot_->isValidResponse(response))
+      if (fetched)
       {
         fetch.cache->value = decodeMessageValue(response, fetch.id);
         ESP_LOGV(TAG, "Fetched msg_id %d: %.2f", static_cast<int>(fetch.id), fetch.cache->value);
