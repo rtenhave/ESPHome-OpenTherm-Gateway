@@ -1111,7 +1111,7 @@ namespace esphome
       for (size_t i = 0; i < exchange_log_count_; i++)
       {
         const Exchange &e = exchange_log_[(start + i) % EXCHANGE_LOG_SIZE];
-        ESP_LOGW(TAG, "  %6.1fs  %-10s thermostat 0x%08X  sent 0x%08X  answer 0x%08X", -(now - e.ms) / 1000.0f,
+        ESP_LOGW(TAG, "  %6.1fs  %-10s thermostat 0x%08X  sent 0x%08X  answer 0x%08X", -static_cast<float>(now - e.ms) / 1000.0f,
                  KIND[e.kind < 6 ? e.kind : 0], static_cast<unsigned>(e.thermostat), static_cast<unsigned>(e.sent),
                  static_cast<unsigned>(e.response));
       }
