@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <vector>
+#include "esphome/core/component.h" // fake_millis
 
 #define IRAM_ATTR
 
@@ -58,6 +59,7 @@ enum OpenThermMessageID
 struct FakeBus
 {
   std::vector<unsigned long> to_boiler;
+  std::vector<unsigned long> to_boiler_ms; // fake_millis when each frame was sent to the boiler
   std::vector<unsigned long> to_thermostat;
   std::map<uint8_t, uint8_t> tsp;
   std::function<unsigned long(unsigned long)> boiler;
@@ -67,6 +69,7 @@ struct FakeBus
   void clear()
   {
     to_boiler.clear();
+    to_boiler_ms.clear();
     to_thermostat.clear();
   }
 };
@@ -101,6 +104,7 @@ public:
   unsigned long sendRequestRaw(unsigned long request)
   {
     bus.to_boiler.push_back(request);
+    bus.to_boiler_ms.push_back(fake_millis);
     if (bus.boiler)
       return bus.boiler(request);
     uint8_t id = getDataID(request);

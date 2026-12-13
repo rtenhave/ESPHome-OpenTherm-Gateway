@@ -366,7 +366,7 @@ The component implements intelligent caching to minimize OpenTherm bus traffic:
 4. When Home Assistant requests sensor updates (every 30s), the component checks cache first:
    - **Cache fresh** (< 1 minute old): Use cached value, **zero bus traffic**
    - **Cache stale but recent** (> 1 min, < 5s since last fetch): Use stale value, **prevent spam**
-   - **Cache very stale** (> 5s since last fetch): Queue a read; `loop()` sends it within 200ms after the next relayed thermostat frame (or immediately if the thermostat is silent for 3s). The new value is published on the next `update()`
+   - **Cache very stale** (> 5s since last fetch): Queue a read; `loop()` sends it within 200ms after the next relayed thermostat frame, at most one own request per relayed frame (or, with the thermostat silent for 3s, one per second). The new value is published on the next `update()`
    - Values with no configured sensor/climate consuming them are never read
 
 **Cached Data IDs**:
@@ -381,7 +381,8 @@ The component implements intelligent caching to minimize OpenTherm bus traffic:
 
 **Safety Features**:
 - **Interrupt safety**: Cache updates happen in `loop()`, not interrupt context
-- **Rate limiting**: Minimum 5 seconds between fetch requests for the same sensor; at most one gateway read per thermostat cycle
+- **Rate limiting**: Minimum 5 seconds between fetch requests for the same sensor; at most one gateway request (read or resend) per thermostat cycle (`own_request_since_relay_`, cleared by each relayed frame)
+- **Conversation gap**: every request to the appliance goes through `talkToAppliance()`, which waits until `MIN_CONVERSATION_GAP_` (120 ms) after the previous conversation ended (OpenTherm 2.2 §4.3: the master waits 100 ms after the end of a conversation). This spaces own requests after a relayed frame and a relayed frame after an own request; never call `ot_->sendRequest()` directly
 - **Millis overflow safe**: Uses unsigned arithmetic that handles 49-day overflow correctly
 - **Failure handling**: Failed fetches don't spam the bus (timestamp updated even on failure)
 
@@ -397,13 +398,15 @@ const unsigned long CACHE_TIMEOUT_{60000};        // 1 minute - cache freshness
 const unsigned long MIN_FETCH_INTERVAL_{5000};    // 5 seconds - rate limit
 const unsigned long FETCH_WINDOW_{200};           // own reads start within 200ms after a relayed frame
 const unsigned long THERMOSTAT_SILENT_{3000};     // no thermostat traffic for 3s: read without waiting
+static constexpr uint32_t MIN_CONVERSATION_GAP_ = 120;   // ms between conversations (spec: >= 100)
+static constexpr uint32_t OWN_REQUEST_INTERVAL_ = 1000;  // own requests while the thermostat is silent
 ```
 
 ### Frame Safety and Anomaly Logging
 
 - Thermostat frames with library status `INVALID` (partial Manchester frame) or `TIMEOUT` (late/stuck) are **not forwarded**. Each one logs `WARN Dropped thermostat frame 0x... (INVALID|TIMEOUT)` and increments the optional `dropped_frames` sensor (diagnostic, `total_increasing`), so HA history records them without a log listener.
 - A boiler response that is `0` (no answer) or has bad parity is not relayed to the thermostat; the thermostat times out and retries. A response of 0 increments the optional `missed_responses` sensor (diagnostic, `total_increasing`; the gateway's own requests count too) and logs WARN `No answer ...` when the library status is `TIMEOUT` (silence) or `No readable answer ...` otherwise (RMT: answer arrived but did not decode). An answer that fails `isValidReply()` counts in `rejected_frames` instead.
-- Silence tracking (`noteApplianceAnswer()`): a silent request increments `silent_responses`; the first one after an answer logs WARN `Appliance silent` and dumps the flight recorder (`exchange_log_`, last 20 exchanges: relayed and own, with thermostat frame, sent frame, answer, kind). The first valid answer afterwards logs `Appliance answering again after x s` and, with `resend_after_silence: true` (default false), queues the last sent WRITE frames of TSet (1), TrSet (16) and Tr (24) (`last_sent_write_`, the frames actually sent, so after limit/manual rewrites). `sendPendingResend()` sends one per own-request window (`ownRequestWindowOpen()`, shared with `fetchPendingValue()`, which it takes priority over), clears an id the thermostat rewrote meanwhile, and gives up after 6 failed attempts.
+- Silence tracking (`noteApplianceAnswer()`): a silent request increments `silent_responses`; the first one after an answer logs WARN `Appliance silent` and dumps the flight recorder (`exchange_log_`, last 20 exchanges: relayed and own, with thermostat frame, sent frame, answer, kind). The first valid answer afterwards logs `Appliance answering again after x s` and, with `resend_after_silence: true` (default false), queues the last sent WRITE frames of TSet (1), TrSet (16) and Tr (24) (`last_sent_write_`, the frames actually sent, so after limit/manual rewrites). `sendPendingResend()` sends one per own-request window (`ownRequestWindowOpen()`: one per relayed thermostat frame, shared with `fetchPendingValue()`, which it takes priority over), so the three go out in three consecutive thermostat cycles. An id the thermostat rewrote meanwhile is dropped, including the write that itself ended the silence (`noteApplianceAnswer()` runs before the resend bit is cleared). Gives up after 6 failed attempts.
 - `processRequest()` logs nothing between receiving a thermostat frame and answering it (except rejections, which end the exchange): log output (USB serial, API over WiFi) delays the exchange and causes boiler timeouts, worst at VERBOSE. Logging follows `slave_ot_->sendResponse()`.
 - `last_status_response_` is only updated from valid Status responses.
 - Every thermostat WRITE-DATA frame is tracked per data-id (per TSP index for Data-ID 11): the first write logs at WARN (expected once per key after boot), changed data logs at DEBUG. A WARN for a new key long after boot points to a corrupted frame.

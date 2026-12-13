@@ -291,6 +291,17 @@ namespace esphome
       bool sendPendingResend(); // true when it sent something this loop
       bool ownRequestWindowOpen();
 
+      // OpenTherm 2.2 section 4.3: the master waits 100 ms after the end of a conversation before
+      // starting the next. Every request to the appliance goes through talkToAppliance(), which keeps
+      // this gap (with margin), also between a relayed frame and the gateway's own requests.
+      static constexpr uint32_t MIN_CONVERSATION_GAP_ = 120;
+      // With a silent thermostat, the gateway's own requests are spaced like a thermostat's
+      static constexpr uint32_t OWN_REQUEST_INTERVAL_ = 1000;
+      uint32_t last_conversation_end_ms_{0};
+      bool appliance_talked_{false};
+      bool own_request_since_relay_{false}; // at most one own request per relayed thermostat frame
+      unsigned long talkToAppliance(unsigned long request);
+
       // CH setpoint limit
       float ch_limit_default_{NAN};
       number::Number *ch_limit_number_{nullptr};

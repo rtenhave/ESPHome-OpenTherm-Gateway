@@ -320,6 +320,7 @@ opentherm:
 - Rejected frames are not forwarded or answered, logged at WARN and counted in `rejected_frames`.
 - A request without a usable boiler answer is counted in `missed_responses` (relayed and the gateway's own requests). If the boiler did not answer at all, it also counts in `silent_responses`, and the first silence logs the last 20 exchanges at WARN (flight recorder), so DEBUG logging is enough to see what came before it. Many misses point to timing or wiring on the boiler side; see Troubleshooting.
 - Some appliances (e.g. Weheat Flint) drop the room setpoint and room temperature after a silence until the thermostat writes them again, which can take a minute or more. `resend_after_silence: true` (default off) makes the gateway resend the last sent TSet (1), room setpoint (16) and room temperature (24) as soon as the boiler answers again, one per thermostat cycle, skipping any the thermostat already rewrote; it gives up after 6 failed attempts.
+- Every request to the boiler, relayed or the gateway's own, starts at least 120 ms after the previous conversation ended (OpenTherm 2.2 §4.3 requires 100 ms), and the gateway sends at most one own request per thermostat cycle.
 
 ### Transparent Slave Parameters (TSP)
 

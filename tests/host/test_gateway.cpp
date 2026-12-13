@@ -514,9 +514,14 @@ static void resend_after_silence_sends_last_setpoints_once_answering_again()
 
   gw.boiler_quiet = false;
   gw.relay(frame(READ_DATA, 25, 0)); // answering again
+  // One own request per thermostat cycle
   CHECK(gw.loopOnce() == std::vector<unsigned long>{tset});
+  CHECK(gw.loopOnce().empty());
+  gw.relay(frame(READ_DATA, 25, 0));
   CHECK(gw.loopOnce() == std::vector<unsigned long>{trset});
+  gw.relay(frame(READ_DATA, 25, 0));
   CHECK(gw.loopOnce() == std::vector<unsigned long>{tr});
+  gw.relay(frame(READ_DATA, 25, 0));
   CHECK(gw.loopOnce().empty());
 }
 
@@ -533,6 +538,7 @@ static void resend_skips_values_the_thermostat_already_refreshed()
   const unsigned long tr_new = frame(WRITE_DATA, 24, 0x14A0);
   CHECK(gw.forwards(tr_new)); // thermostat writes Tr itself before the resend
   CHECK(gw.loopOnce() == std::vector<unsigned long>{trset});
+  gw.relay(frame(READ_DATA, 25, 0));
   CHECK(gw.loopOnce().empty());
 }
 
@@ -574,8 +580,60 @@ static void resend_gives_up_after_repeated_failures()
   bus.boiler = [](unsigned long) { return 0ul; }; // resends get no answer
   bus.zero_status = INVALID;
   for (int i = 0; i < 6; i++)
+  {
+    gw.relay(frame(READ_DATA, 25, 0));
     CHECK(gw.loopOnce().size() == 1);
+  }
+  gw.relay(frame(READ_DATA, 25, 0));
   CHECK(gw.loopOnce().empty());
+}
+
+static void recovering_write_is_not_resent()
+{
+  SilenceGateway gw(true);
+  const unsigned long tset = frame(WRITE_DATA, 1, 0x1B00), trset = frame(WRITE_DATA, 16, 0x1400),
+                      tr = frame(WRITE_DATA, 24, 0x1499);
+  gw.relay(trset);
+  gw.relay(tr);
+  gw.boiler_quiet = true;
+  gw.relay(tset); // silence on the TSet write itself
+  gw.boiler_quiet = false;
+  CHECK(gw.forwards(tset)); // the thermostat's retry is the first answer again
+  CHECK(gw.loopOnce() == std::vector<unsigned long>{trset});
+  gw.relay(frame(READ_DATA, 25, 0));
+  CHECK(gw.loopOnce() == std::vector<unsigned long>{tr});
+  gw.relay(frame(READ_DATA, 25, 0));
+  CHECK(gw.loopOnce().empty()); // TSet was refreshed by the thermostat, not resent
+}
+
+static void own_request_keeps_100ms_after_previous_conversation()
+{
+  SilenceGateway gw(true);
+  gw.relay(frame(WRITE_DATA, 16, 0x1400));
+  gw.boiler_quiet = true;
+  gw.relay(frame(READ_DATA, 25, 0));
+  gw.boiler_quiet = false;
+  gw.relay(frame(READ_DATA, 25, 0));
+  const unsigned long conversation_end = fake_millis; // the stub answers instantly
+  gw.loopOnce();
+  CHECK(bus.to_boiler.size() == 1);
+  CHECK(bus.to_boiler_ms.size() == 1 && bus.to_boiler_ms[0] - conversation_end >= 100);
+}
+
+static void relayed_frame_waits_after_own_request()
+{
+  SilenceGateway gw(true);
+  gw.relay(frame(WRITE_DATA, 16, 0x1400));
+  gw.boiler_quiet = true;
+  gw.relay(frame(READ_DATA, 25, 0));
+  gw.boiler_quiet = false;
+  gw.relay(frame(READ_DATA, 25, 0));
+  gw.loopOnce(); // own resend
+  const unsigned long own_end = fake_millis;
+  // A thermostat frame that arrived during the own request is relayed right away, but not before 100 ms
+  bus.clear();
+  OpenthermComponent::processRequest(frame(READ_DATA, 25, 0), OpenThermResponseStatus::SUCCESS);
+  CHECK(bus.to_boiler_ms.size() == 1 && bus.to_boiler_ms[0] - own_end >= 100);
 }
 
 int main()
@@ -616,6 +674,9 @@ int main()
   resend_is_off_by_default();
   resend_uses_the_frame_actually_sent();
   resend_gives_up_after_repeated_failures();
+  recovering_write_is_not_resent();
+  own_request_keeps_100ms_after_previous_conversation();
+  relayed_frame_waits_after_own_request();
 
   std::printf(failures ? "%d check(s) failed\n" : "all host tests passed\n", failures);
   return failures ? 1 : 0;

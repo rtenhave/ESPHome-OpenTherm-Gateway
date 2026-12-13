@@ -110,7 +110,7 @@ namespace esphome
       // Read max CH setpoint (Data-ID 57)
       if (max_ch_setpoint_sensor_ != nullptr)
       {
-        unsigned long response = ot_->sendRequest(ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::MaxTSet, 0));
+        unsigned long response = talkToAppliance(ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::MaxTSet, 0));
         if (ot_->isValidResponse(response))
         {
           float value = ot_->getFloat(response);
@@ -125,7 +125,7 @@ namespace esphome
       // Read max relative modulation (Data-ID 14)
       if (max_modulation_sensor_ != nullptr)
       {
-        unsigned long response = ot_->sendRequest(ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::MaxRelModLevelSetting, 0));
+        unsigned long response = talkToAppliance(ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::MaxRelModLevelSetting, 0));
         if (ot_->isValidResponse(response))
         {
           float value = ot_->getFloat(response);
@@ -137,7 +137,7 @@ namespace esphome
       // Read OpenTherm versions (Data-ID 124, 125)
       if (master_ot_version_sensor_ != nullptr)
       {
-        unsigned long response = ot_->sendRequest(ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::OpenThermVersionMaster, 0));
+        unsigned long response = talkToAppliance(ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::OpenThermVersionMaster, 0));
         if (ot_->isValidResponse(response))
         {
           float value = ot_->getFloat(response);
@@ -148,7 +148,7 @@ namespace esphome
 
       if (slave_ot_version_sensor_ != nullptr)
       {
-        unsigned long response = ot_->sendRequest(ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::OpenThermVersionSlave, 0));
+        unsigned long response = talkToAppliance(ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::OpenThermVersionSlave, 0));
         if (ot_->isValidResponse(response))
         {
           float value = ot_->getFloat(response);
@@ -290,7 +290,7 @@ namespace esphome
         // OEM fault code (Data-ID 5) - Application-specific fault flags
         if (oem_fault_code_sensor_ != nullptr)
         {
-          unsigned long response = ot_->sendRequest(ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::ASFflags, 0));
+          unsigned long response = talkToAppliance(ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::ASFflags, 0));
           if (ot_->isValidResponse(response))
           {
             uint16_t fault_code = response & 0xFF; // Low byte contains OEM fault code
@@ -305,7 +305,7 @@ namespace esphome
         // OEM diagnostic code (Data-ID 115)
         if (oem_diagnostic_code_sensor_ != nullptr)
         {
-          unsigned long response = ot_->sendRequest(ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::OEMDiagnosticCode, 0));
+          unsigned long response = talkToAppliance(ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::OEMDiagnosticCode, 0));
           if (ot_->isValidResponse(response))
           {
             uint16_t diag_code = response & 0xFFFF; // Full 16-bit diagnostic code
@@ -433,7 +433,7 @@ namespace esphome
 
       unsigned int data = ot_->temperatureToData(temperature);
       unsigned long request = ot_->buildRequest(OpenThermRequestType::WRITE, write_msg_id, data);
-      unsigned long response = ot_->sendRequest(request);
+      unsigned long response = talkToAppliance(request);
 
       if (!ot_->isValidResponse(response))
       {
@@ -448,7 +448,7 @@ namespace esphome
       const int max_retries = 3;
       for (int retry = 0; retry < max_retries; retry++)
       {
-        unsigned long read_response = ot_->sendRequest(
+        unsigned long read_response = talkToAppliance(
             ot_->buildRequest(OpenThermRequestType::READ, read_msg_id, 0));
 
         if (ot_->isValidResponse(read_response))
@@ -643,7 +643,7 @@ namespace esphome
 
       // No logging until the thermostat has its answer: log output (USB serial, API over WiFi)
       // takes time and would delay the exchange on both sides.
-      unsigned long response = instance_->ot_->sendRequest(request);
+      unsigned long response = instance_->talkToAppliance(request);
       bool relayed = instance_->isValidReply(request, response);
       // No answer at all (as opposed to an answer that couldn't be read)
       const bool silent = response == 0 && instance_->ot_->getLastResponseStatus() == OpenThermResponseStatus::TIMEOUT;
@@ -665,6 +665,7 @@ namespace esphome
       if (relayed)
         instance_->slave_ot_->sendResponse(thermostat_response);
       instance_->last_relay_ms_ = millis();
+      instance_->own_request_since_relay_ = false;
 
       // Exchange finished; logging is safe from here
       if (!relayed)
@@ -683,6 +684,8 @@ namespace esphome
       instance_->recordExchange(thermostat_request, request, response,
                                 relayed ? EXCHANGE_OK
                                         : (silent ? EXCHANGE_SILENT : (response == 0 ? EXCHANGE_UNREAD : EXCHANGE_REJECTED)));
+      // First note the answer (this may queue resends), then drop what this very frame refreshed
+      instance_->noteApplianceAnswer(relayed && instance_->ot_->isValidResponse(response), silent);
       if (msg_type == OpenThermMessageType::WRITE_DATA)
       {
         int idx = resendIndex(static_cast<uint8_t>(id));
@@ -693,7 +696,6 @@ namespace esphome
             instance_->resend_mask_ &= ~(1u << idx); // the thermostat refreshed it itself
         }
       }
-      instance_->noteApplianceAnswer(relayed && instance_->ot_->isValidResponse(response), silent);
       if (tset_changed)
       {
         ESP_LOGD(TAG, "%s thermostat write id %u: %.1f°C -> %.1f°C", manual_changed ? "Manual" : "Limited",
@@ -859,7 +861,7 @@ namespace esphome
       ESP_LOGI(TAG, "Writing TSP 0x%02X = %d", tsp.index, value);
       unsigned long request = ot_->buildRequest(OpenThermRequestType::WRITE, OpenThermMessageID::TSPindexTSPvalue,
                                                 (tsp.index << 8) | static_cast<uint8_t>(value));
-      unsigned long response = ot_->sendRequest(request);
+      unsigned long response = talkToAppliance(request);
       slave_ot_->process();
       if (!isValidReply(request, response) || ot_->getMessageType(response) != OpenThermMessageType::WRITE_ACK)
       {
@@ -868,7 +870,7 @@ namespace esphome
       }
 
       request = ot_->buildRequest(OpenThermRequestType::READ, OpenThermMessageID::TSPindexTSPvalue, tsp.index << 8);
-      response = ot_->sendRequest(request);
+      response = talkToAppliance(request);
       slave_ot_->process();
       if (!isValidReply(request, response) || ot_->getMessageType(response) != OpenThermMessageType::READ_ACK)
       {
@@ -1065,14 +1067,31 @@ namespace esphome
       pending_fetches_.push_back({&cache, msg_id, data});
     }
 
+    unsigned long OpenthermComponent::talkToAppliance(unsigned long request)
+    {
+      if (appliance_talked_)
+      {
+        uint32_t since = millis() - last_conversation_end_ms_;
+        if (since < MIN_CONVERSATION_GAP_)
+          delay(MIN_CONVERSATION_GAP_ - since);
+      }
+      unsigned long response = ot_->sendRequest(request);
+      last_conversation_end_ms_ = millis();
+      appliance_talked_ = true;
+      return response;
+    }
+
     bool OpenthermComponent::ownRequestWindowOpen()
     {
       if (!slave_ot_->isReady())
         return false;
-      // The thermostat sends about one frame per second. Sending right after a relayed frame keeps our
-      // blocking request out of the way of the next one; with a silent thermostat, send anyway.
       unsigned long since_relay = millis() - last_relay_ms_;
-      return since_relay <= FETCH_WINDOW_ || since_relay >= THERMOSTAT_SILENT_;
+      // With a silent thermostat, send anyway, one request per OWN_REQUEST_INTERVAL_
+      if (since_relay >= THERMOSTAT_SILENT_)
+        return !appliance_talked_ || millis() - last_conversation_end_ms_ >= OWN_REQUEST_INTERVAL_;
+      // The thermostat sends about one frame per second. One own request right after a relayed frame
+      // keeps it out of the way of the next one.
+      return since_relay <= FETCH_WINDOW_ && !own_request_since_relay_;
     }
 
     int OpenthermComponent::resendIndex(uint8_t data_id)
@@ -1162,7 +1181,8 @@ namespace esphome
         idx++;
       const unsigned long request = last_sent_write_[idx];
 
-      unsigned long response = ot_->sendRequest(request);
+      own_request_since_relay_ = true;
+      unsigned long response = talkToAppliance(request);
       const bool ok = isValidReply(request, response) && ot_->isValidResponse(response);
       const bool silent = response == 0 && ot_->getLastResponseStatus() == OpenThermResponseStatus::TIMEOUT;
       recordExchange(0, request, response, ok ? EXCHANGE_OWN : EXCHANGE_OWN_FAIL);
@@ -1204,7 +1224,8 @@ namespace esphome
       pending_fetches_.erase(pending_fetches_.begin());
 
       unsigned long request = ot_->buildRequest(OpenThermRequestType::READ, fetch.id, fetch.data);
-      unsigned long response = ot_->sendRequest(request);
+      own_request_since_relay_ = true;
+      unsigned long response = talkToAppliance(request);
       fetch.cache->last_update = millis(); // Also on failure, to rate limit retries
       if (response == 0)
         missed_responses_++;
@@ -1270,7 +1291,7 @@ namespace esphome
           0x0100);                      // HB=1 (BLOR command), LB=0
 
       ESP_LOGD(TAG, "BLOR request: 0x%08lX", request);
-      unsigned long response = ot_->sendRequest(request);
+      unsigned long response = talkToAppliance(request);
       ESP_LOGD(TAG, "BLOR response: 0x%08lX", response);
 
       if (ot_->isValidResponse(response))
